@@ -50,6 +50,8 @@ from PySide6.QtWidgets import (
 
 UI_FONT_FAMILY = 'Microsoft YaHei UI'
 UI_FONT_SIZE = 9  # 12px @ 96dpi
+# 当前主控制器（用于设置页开关立即生效，如关闭截图时收起活动遮罩）
+_ACTIVE_CTRL = None
 LAST_GRAB_DPR = 1.0
 # 最近一次截图结果的 (物理宽, 物理高, dpr)：贴图从剪贴板取图时用于恢复 dpr
 LAST_CAPTURE_PIX = None
@@ -313,6 +315,7 @@ QLineEdit, QComboBox, QListWidget { background:#FFFFFF; color:#243044;
 QLineEdit:hover, QComboBox:hover, QListWidget:hover { border-color:#AFC2DF; }
 QLineEdit:focus, QComboBox:focus, QListWidget:focus { border:1px solid #4C86F5; }
 QComboBox { padding:2px 30px 2px 10px; }
+QComboBox QLineEdit { background:transparent; border:none; padding:0; }
 QComboBox::drop-down { subcontrol-origin:border; subcontrol-position:top right;
    width:26px; border:none; border-left:1px solid #E3EAF5;
    border-top-right-radius:7px; border-bottom-right-radius:7px;
@@ -431,6 +434,7 @@ QPushButton[miniReset="true"]:pressed { background:#DCE8FF; }
    color:#243044; border:1px solid #CFDAEA; border-radius:8px;
    padding:2px 10px; min-height:20px; }
 #taskbarPage QComboBox { padding:2px 30px 2px 10px; }
+#taskbarPage QComboBox QLineEdit { background:transparent; border:none; padding:0; }
 #taskbarPage QComboBox:hover, #taskbarPage QLineEdit:hover { border-color:#AFC2DF; }
 #taskbarPage QComboBox:focus, #taskbarPage QLineEdit:focus { border-color:#4C86F5; }
 #taskbarPage QComboBox::drop-down { subcontrol-origin:border;
@@ -711,6 +715,9 @@ def patch_main():
                                    HOVER_BG_TRANSPARENT_DEFAULT)
     config_mod.DEFAULTS['hover_opacity'] = HOVER_OPACITY_DEFAULT
     config_mod.DEFAULTS.setdefault('hover_opacity_custom', False)
+    # 截图 / 贴图总开关：默认开启，关闭后热键与托盘入口立即失效，配置持久化
+    config_mod.DEFAULTS.setdefault('capture_enabled', True)
+    config_mod.DEFAULTS.setdefault('pin_enabled', True)
 
     orig_pin_clipboard = main_mod.Controller.pin_clipboard
 
@@ -851,11 +858,30 @@ def patch_main():
     orig_capture = main_mod.Controller.capture
 
     def capture(self, *args, **kwargs):
+        _cfg = getattr(self, 'cfg', None)
+        if _cfg is not None and not bool(_cfg.get('capture_enabled', True)):
+            win = getattr(self, 'capture_win', None)
+            if win is not None and win.isVisible():
+                try:
+                    win.close()
+                except Exception:
+                    pass
+            return None
         # 调色板处于模态时会截获鼠标输入，导致截图遮罩无法框选；先自动收起
         _close_active_color_dialogs()
         return orig_capture(self, *args, **kwargs)
 
     main_mod.Controller.capture = capture
+
+    orig_pin_clip = main_mod.Controller.pin_clipboard
+
+    def pin_clipboard(self, *args, **kwargs):
+        _cfg = getattr(self, 'cfg', None)
+        if _cfg is not None and not bool(_cfg.get('pin_enabled', True)):
+            return None
+        return orig_pin_clip(self, *args, **kwargs)
+
+    main_mod.Controller.pin_clipboard = pin_clipboard
 
     orig_run = main_mod.run
 
@@ -867,8 +893,11 @@ def patch_main():
 
     orig_ctrl_init = main_mod.Controller.__init__
 
+    global _ACTIVE_CTRL
+
     def ctrl_init(self, app, *args, **kwargs):
         init_app_style(app)
+        _ACTIVE_CTRL = self
         ret = orig_ctrl_init(self, app, *args, **kwargs)
         # 屏幕分辨率 / DPI / 多显示器变化后自动重新贴底，避免任务栏滞留屏外
         dock = getattr(self, 'dock', None)
@@ -2689,6 +2718,87 @@ def _fit_control_width(w, cap=360):
         w.setAlignment(Qt.AlignCenter)
 
 
+def _center_input_text(root):
+    """所有输入框文字按实际可见文本区水平/垂直居中。
+
+    QSpinBox 的上下按键、QComboBox 的下拉箭头不计入可见文本区，
+    因此 SpinBox 继承内部 QLineEdit 的居中几何（已扣除按键宽度），
+    QComboBox 采用只读 lineEdit 居中，不改变下拉 5 项与选择行为。
+    """
+    if root is None:
+        return
+    for w in root.findChildren(QSpinBox):
+        w.setAlignment(Qt.AlignCenter)
+        le = w.findChild(QLineEdit)
+        if le is not None:
+            le.setAlignment(Qt.AlignCenter)
+    for w in root.findChildren(QLineEdit):
+        if w.objectName() == 'qt_spinbox_lineedit':
+            continue
+        par = w.parentWidget()
+        if not isinstance(par, (QSpinBox, QComboBox)):
+            w.setAlignment(Qt.AlignCenter)
+    for w in root.findChildren(QComboBox):
+        was_editable = w.isEditable()
+        if not was_editable:
+            w.setEditable(True)
+            w.setInsertPolicy(QComboBox.NoInsert)
+        le = w.lineEdit()
+        if le is not None:
+            if not was_editable:
+                le.setReadOnly(True)
+            le.setAlignment(Qt.AlignCenter)
+
+
+def _align_output_rows(root):
+    """截图-输出：保存文件夹与文件名规则输入框沿同一网格线对齐、同宽同高。"""
+    out = next((g for g in root.findChildren(QGroupBox)
+                if g.title().startswith('输出（')), None)
+    if out is None:
+        return
+    lay = out.layout()
+    if not isinstance(lay, QFormLayout):
+        return
+    rows = []
+    for r in range(lay.rowCount()):
+        li = lay.itemAt(r, QFormLayout.LabelRole)
+        fi = lay.itemAt(r, QFormLayout.FieldRole)
+        lw = li.widget() if li is not None else None
+        fw = fi.widget() if fi is not None else None
+        if isinstance(lw, QLabel) and lw.text() in ('保存文件夹', '文件名规则'):
+            le = fw.findChild(QLineEdit) if fw is not None else None
+            if le is not None:
+                rows.append((lw, fw, le))
+    if len(rows) < 2:
+        return
+    fm = rows[0][2].fontMetrics()
+    need = max(fm.horizontalAdvance(le.text() or '') for _l, _f, le in rows)
+    out_w = max(340, min(520, need + 40))
+    ch = _input_compact_height(rows[0][2])
+    for lw, fw, le in rows:
+        hl = fw.layout()
+        if isinstance(hl, QHBoxLayout):
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(8)
+            for k in range(hl.count()):
+                b = hl.itemAt(k).widget()
+                if isinstance(b, QPushButton):
+                    b.setMinimumHeight(ch)
+                    b.setMaximumHeight(ch)
+        le.setMinimumWidth(out_w)
+        le.setMaximumWidth(out_w)
+        le.setMinimumHeight(ch)
+        le.setMaximumHeight(ch)
+        le.setAlignment(Qt.AlignCenter)
+        le.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        fw.setMinimumHeight(ch)
+        fw.setMaximumHeight(ch)
+        lw.setMinimumHeight(ch)
+        lw.setMaximumHeight(ch)
+        lw.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    lay.setVerticalSpacing(12)
+
+
 def _tighten_settings_layouts(root):
     """设置页统一：标题与控件垂直中心对齐、控件紧凑居中、列宽按内容收紧。"""
     if root is None:
@@ -2762,7 +2872,8 @@ def _tighten_settings_layouts(root):
                                     hb.setStretch(idx, 1)
                                     break
         elif isinstance(lay, QGridLayout):
-            if lay.objectName() in ('r13MergedGrid', 'r13ArrangeGrid'):
+            if lay.objectName() in ('r13MergedGrid', 'r13ArrangeGrid',
+                                    'mergedCbGrid'):
                 continue
             rows, cols = lay.rowCount(), lay.columnCount()
             if rows < 1 or cols < 2 or cols > 8:
@@ -2887,7 +2998,7 @@ def _adapt_layout(widget, depth=0):
                               'pickedColorCode', 'pinPixmapLabel'):
             continue
         if isinstance(w, QLabel):
-            if bool(w.property('mergedHint')):
+            if bool(w.property('mergedHint')) or bool(w.property('mergedTitle')):
                 continue
             txt = w.text() or ''
             if '鼠标移到双箭头上展开' in txt:
@@ -2982,6 +3093,8 @@ def _adapt_layout(widget, depth=0):
     if widget.objectName() == 'settingsDialog' or getattr(
             widget, '_r14_settings', False):
         _tighten_settings_layouts(widget)
+        _align_output_rows(widget)
+    _center_input_text(widget)
     try:
         widget.updateGeometry()
     except Exception:
@@ -3051,11 +3164,32 @@ class _InputPolishFilter(QObject):
 
 
 def _inject_extra_settings(dlg):
-    """在既有设置页表单中追加：截图清晰度档位、纯文字转图片贴图开关。"""
+    """在既有设置页表单中追加：截图/贴图总开关、清晰度档位、文字转图片等。"""
     for g in dlg.findChildren(QGroupBox):
         lay = g.layout()
         if not isinstance(lay, QFormLayout):
             continue
+        if g.title() == '截图行为' and getattr(dlg, 'cb_capture_enabled', None) is None:
+            chk = QCheckBox('开启截图功能（关闭后 ALT+A 与托盘截图立即失效，重启后沿用）')
+            chk.setObjectName('captureEnabled')
+            chk.setToolTip('关闭后不再启动截图遮罩；设置自动保存，关机重启后保持上次选择')
+            chk.setChecked(bool(dlg.cfg.get('capture_enabled', True)))
+
+            def _on_capture_enabled(v, d=dlg):
+                d.cfg.set('capture_enabled', bool(v))
+                if not v:
+                    ctrl = _ACTIVE_CTRL
+                    if ctrl is not None:
+                        win = getattr(ctrl, 'capture_win', None)
+                        if win is not None and win.isVisible():
+                            try:
+                                win.close()
+                            except Exception:
+                                pass
+
+            chk.toggled.connect(_on_capture_enabled)
+            lay.insertRow(0, '截图开关', chk)
+            dlg.cb_capture_enabled = chk
         if g.title() == '截图行为' and getattr(dlg, 'cb_capture_quality', None) is None:
             cb = QComboBox()
             cb.setObjectName('captureQuality')
@@ -3070,6 +3204,15 @@ def _inject_extra_settings(dlg):
             lay.addRow('截图清晰度', cb)
             dlg.cb_capture_quality = cb
         elif g.title() == '贴图窗口':
+            if getattr(dlg, 'cb_pin_enabled', None) is None:
+                chk = QCheckBox('开启贴图功能（关闭后 ALT+S 与截图标注入口立即失效，重启后沿用）')
+                chk.setObjectName('pinEnabled')
+                chk.setToolTip('关闭后不再创建新贴图；设置自动保存，关机重启后保持上次选择')
+                chk.setChecked(bool(dlg.cfg.get('pin_enabled', True)))
+                chk.toggled.connect(
+                    lambda v, d=dlg: d.cfg.set('pin_enabled', bool(v)))
+                lay.insertRow(0, '贴图开关', chk)
+                dlg.cb_pin_enabled = chk
             if getattr(dlg, 'cb_text_to_image', None) is None:
                 chk = QCheckBox('复制纯文字时转成白底文字图片贴图（默认关闭）')
                 chk.setObjectName('textToImagePin')
@@ -3704,6 +3847,16 @@ def _merge_hover_index_field_groups(page):
     h.setSpacing(28)
     hints = []
 
+    # 第十六轮：左右两块共用同一套虚拟网格列宽，使四列复选框一一对齐；
+    # 不绘制任何网格线，仅保留两块中间的竖向分隔线。
+    all_cbs = ([w for w in right_items if isinstance(w, QCheckBox)]
+               + [w for w in left_items if isinstance(w, QCheckBox)])
+    _cb_fm = all_cbs[0].fontMetrics() if all_cbs else QLabel().fontMetrics()
+    _col_w = max(
+        [_cb_fm.horizontalAdvance(cb.text() or '') + 40 for cb in all_cbs]
+        or [160])
+    _col_w = max(160, _col_w)
+
     def _section(items, title, obj_name):
         col = QVBoxLayout()
         # 右侧预留 20px 空白，保证小字按窗口宽度换行时不贴边、不溢出
@@ -3712,8 +3865,11 @@ def _merge_hover_index_field_groups(page):
         t = QLabel(title)
         t.setObjectName(obj_name + 'Title')
         t.setProperty('hint', True)
+        t.setProperty('mergedTitle', True)
         t.setStyleSheet('color:#2563EB;font-size:12px;font-weight:600;')
-        t.setWordWrap(True)
+        # 标题单行显示，避免 wordWrap 标签在窄窗口时把 minimumHeight 抬高后
+        # 宽窗口也回不到单行（小字说明仍按窗口宽度换行）
+        t.setWordWrap(False)
         col.addWidget(t)
         for w in items:
             if isinstance(w, (QCheckBox, QPushButton)):
@@ -3728,9 +3884,13 @@ def _merge_hover_index_field_groups(page):
             hints.append(w)
             col.addWidget(w)
         cb_grid = QGridLayout()
+        cb_grid.setObjectName('mergedCbGrid')
         cb_grid.setContentsMargins(0, 0, 0, 0)
         cb_grid.setHorizontalSpacing(28)
         cb_grid.setVerticalSpacing(10)
+        for c in range(2):
+            cb_grid.setColumnMinimumWidth(c, _col_w)
+            cb_grid.setColumnStretch(c, 1)
         for i, cb in enumerate(w for w in items if isinstance(w, QCheckBox)):
             cb_grid.addWidget(cb, i // 2, i % 2)
         col.addLayout(cb_grid)
@@ -4066,7 +4226,10 @@ def patch_settings_dialog():
             '输入框统一圆角样式，下拉框默认显示 5 项、多余项可上下滑动，鼠标滚轮不再误改数值而只滚动页面；'
             '输入框高度紧凑合适、与前置标题同一水平中心线对齐且行距舒适，文件夹地址与命名规则等长文本输入框自动加长完整显示，'
             '命名预览的示例与可用占位符各自保持同一行；'
-            '「显示条目 / 显示字段」合并区说明高度稳定，不再随窗口缩放无限拉长；'
+            '「显示条目 / 显示字段」合并区四列按同一虚拟网格线一一对齐、不绘网格线、中间保留单条竖线分隔，说明高度稳定不再随窗口缩放无限拉长；'
+            '所有输入框文字按实际可见文本区（扣除上下按键与下拉箭头）水平垂直居中；'
+            '截图-输出中保存文件夹与文件名规则输入框同宽同高、沿网格线对齐且与标题中心对齐；'
+            '截图行为与贴图窗口顶部各增设总开关（默认开启，关闭立即生效且重启后沿用）；'
             '左下角任务栏加入隐藏自愈与屏幕变化自动重贴底，避免偶发消失。<br><br>'
             '<b>快捷操作</b>：默认 ALT+A 截图、ALT+S 贴图、ALT+H 悬停行情、ALT+T 任务栏显隐（均可自定义）；'
             '贴图滚轮默认以鼠标所在点为基准缩放（可在贴图设置改为以左上角为基准）；'
@@ -4376,6 +4539,10 @@ def patch_pinboard():
     orig_pin = pb.PinManager.pin
 
     def pin(self, pixmap, pos=None):
+        # 贴图总开关关闭时，停止一切新贴图（热键 / 托盘 / 截图标注入口）
+        _cfg = getattr(self, 'cfg', None)
+        if _cfg is not None and not bool(_cfg.get('pin_enabled', True)):
+            return None
         # 贴图默认落在最近一次截图框选区的左上角（逻辑全局坐标）
         if pos is None and LAST_CAPTURE_POS is not None:
             pos = QPoint(*LAST_CAPTURE_POS)
