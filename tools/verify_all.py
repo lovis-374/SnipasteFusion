@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QApplication, QLabel, QPushButton, QToolButton, QGroupBox, QWidget, QFrame,
     QFormLayout, QLineEdit, QComboBox, QSpinBox, QAbstractSpinBox,
     QScrollArea, QSlider, QColorDialog, QMenu, QGraphicsDropShadowEffect,
-    QCheckBox, QHBoxLayout, QLayout,
+    QCheckBox, QHBoxLayout, QLayout, QListWidget,
 )
 from PySide6.QtCore import QRect, QPoint, QPointF, QEvent, Qt
 from PySide6.QtGui import (
@@ -1669,22 +1669,28 @@ for _i32 in range(_dlg32.tabs.count()):
         break
 for _ in range(3):
     a.processEvents(); time.sleep(0.02)
-_gi32 = next((g for g in _dlg32.findChildren(QGroupBox)
-              if g.title().startswith('显示条目')), None)
+_gi32 = _dlg32.findChild(QGroupBox, 'r19FieldIndexHost')
 assert _gi32 is not None
 assert not [g for g in _dlg32.findChildren(QGroupBox)
-            if g.title().startswith('显示字段')], 'FIELD_GROUP_STILL_SEPARATE'
+            if g.title().startswith('显示字段')
+            or g.title().startswith('显示条目')], 'FIELD_INDEX_STILL_SEPARATE'
 _cbs32 = _gi32.findChildren(QCheckBox)
 assert len(_cbs32) == 8, len(_cbs32)
 _idx32 = [c for c in _cbs32 if '[' in (c.toolTip() or c.text())]
 _fld32 = [c for c in _cbs32 if '[' not in (c.toolTip() or c.text())]
 assert len(_idx32) == 4 and len(_fld32) == 4
-assert (min(c.mapTo(_gi32, QPoint(0, 0)).x() for c in _idx32)
-        - max(c.mapTo(_gi32, QPoint(0, 0)).x() for c in _fld32) > 60), \
-    'FIELD_INDEX_NOT_SIDE_BY_SIDE'
-assert any(f.frameShape() == QFrame.VLine for f in _gi32.findChildren(QFrame))
-assert any(isinstance(l, QHBoxLayout) and l.spacing() >= 20
-               for l in _gi32.findChildren(QLayout))
+_tf32 = _gi32.findChild(QLabel, 'hoverFieldTitle')
+_ti32 = _gi32.findChild(QLabel, 'hoverIndexTitle')
+assert _tf32 is not None and _ti32 is not None
+assert _tf32.mapTo(_gi32, QPoint(0, 0)).y() + 30 < \
+       _ti32.mapTo(_gi32, QPoint(0, 0)).y(), 'FIELD_INDEX_NOT_STACKED'
+assert any(f.frameShape() == QFrame.HLine for f in _gi32.findChildren(QFrame))
+assert any(isinstance(l, QHBoxLayout) and l.spacing() >= 12
+               for l in _dlg32.findChildren(QLayout))
+_lst32 = _dlg32.findChild(QListWidget, 'lst_hover_order')
+assert _lst32 is not None and 240 <= _lst32.width() <= 300, _lst32.width()
+assert _gi32.mapTo(_dlg32, QPoint(0, 0)).x() + 200 < \
+       _lst32.mapTo(_dlg32, QPoint(0, 0)).x()
 
 # 排列方式：文字颜色缩进两字，按钮整体前移且统一宽度
 for _i32 in range(_dlg32.tabs.count()):
@@ -1748,7 +1754,7 @@ log.append('32) 第十三轮：悬停浮窗默认不开启透明时显示与 Win
            '（不透明度默认 100% 且仅作用于背景板，旧配置 50% 自动迁移），开启单独透明后仅背景透明；'
            '两种状态下浮窗本体/滚动视口/页面均保留 alpha>=2 底色，任意位置均可按住拖动；'
            '贴图滚轮改为多帧缓动平滑缩放并锁定母版来源，位置与尺寸同帧更新、宽高比稳定、'
-           '光标锚点/左上角基准均保持；「显示条目」与「显示字段」合并到同一分组（左字段、右条目）并调宽间隔；'
+           '光标锚点/左上角基准均保持；「显示条目」与「显示字段」合并到同一区域（右栏上下排布）并调宽间隔；'
            '排列方式两行「文字颜色」缩进两字、后续按钮整体前移且所有按钮统一宽度沿网格对齐；'
            '尺寸、任务栏偏移与悬停位置比例在 1280x720 ~ 3840x2160 间迁移一致')
 
@@ -1763,15 +1769,15 @@ for _i33 in range(_dlg33.tabs.count()):
         break
 for _ in range(3):
     a.processEvents(); time.sleep(0.02)
-_gi33 = next((g for g in _dlg33.findChildren(QGroupBox)
-              if g.title().startswith('显示条目')), None)
+_gi33 = _dlg33.findChild(QGroupBox, 'r19FieldIndexHost')
 assert _gi33 is not None
 _cbs33 = _gi33.findChildren(QCheckBox)
 _idx33 = [c for c in _cbs33 if '[' in (c.toolTip() or c.text())]
 _fld33 = [c for c in _cbs33 if '[' not in (c.toolTip() or c.text())]
-assert (min(c.mapTo(_gi33, QPoint(0, 0)).x() for c in _idx33)
-        - max(c.mapTo(_gi33, QPoint(0, 0)).x() for c in _fld33) > 60), \
-    'R14_FIELD_LEFT_INDEX_RIGHT'
+assert _gi33.findChild(QLabel, 'hoverFieldTitle').mapTo(
+    _gi33, QPoint(0, 0)).y() < _gi33.findChild(
+        QLabel, 'hoverIndexTitle').mapTo(_gi33, QPoint(0, 0)).y(), \
+    'R19_FIELD_ABOVE_INDEX'
 _hints33 = [lb for lb in _gi33.findChildren(QLabel)
             if '波动数值与幅度' in lb.text() or '共用行情源' in lb.text()]
 assert len(_hints33) == 2 and all(lb.wordWrap() for lb in _hints33)
@@ -1820,7 +1826,7 @@ assert all(f.fieldGrowthPolicy() == QFormLayout.FieldsStayAtSizeHint
 assert 'text-align:center' in fixes._theme_qss()
 _dlg33.close()
 
-log.append('33) 第十四轮：显示字段/显示条目左右对调（左字段右条目）且小字按窗口换行并预留空间；'
+log.append('33) 第十四轮：显示字段/显示条目同区排布且小字按窗口换行并预留空间；'
            '浮窗外观与全局设置页标题与控件紧凑、垂直中心对齐、按钮输入框按最长选项加余量收紧且文字居中；'
            '调色板改为全中文非原生美化界面，打开截图时自动关闭模态调色板修复无法框选；'
            '贴图滚轮连续缩放母版锁定、锚点稳定、动画平滑无跳图；'
