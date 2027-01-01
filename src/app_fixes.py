@@ -27,6 +27,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+import time
 import urllib.request
 
 from PySide6.QtCore import (Qt, QRect, QRectF, QPoint, QPointF, QSize, QTimer,
@@ -34,14 +36,16 @@ from PySide6.QtCore import (Qt, QRect, QRectF, QPoint, QPointF, QSize, QTimer,
 from PySide6.QtGui import (
     QColor, QFont, QImage, QPainter, QPen, QBrush, QPixmap, QPolygonF,
     QCursor, QFontMetrics, QGuiApplication, QAction, QTransform,
+    QPainterPath,
 )
 from PySide6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton, QToolButton,
-    QLineEdit, QComboBox, QSpinBox, QAbstractButton, QFormLayout, QGridLayout,
+    QLineEdit, QComboBox, QSpinBox, QAbstractSpinBox, QAbstractScrollArea,
+    QAbstractButton, QFormLayout, QGridLayout,
     QHBoxLayout, QVBoxLayout, QLayout, QSizePolicy, QScrollArea,
     QFrame, QMenu, QListWidget, QGroupBox, QScrollBar,
     QButtonGroup, QSlider, QCheckBox, QColorDialog, QInputDialog,
-    QPlainTextEdit,
+    QPlainTextEdit, QGraphicsDropShadowEffect, QSpacerItem,
 )
 
 UI_FONT_FAMILY = 'Microsoft YaHei UI'
@@ -54,6 +58,43 @@ LAST_CAPTURE_POS = None
 # 截图清晰度档位：2K / 4K 超清输出（Lanczos 高质量重采样 + 轻度锐化）
 CAPTURE_QUALITY_DEFAULT = '2k'
 QUALITY_LONG_EDGE = {'native': 0, '2k': 2560, '4k': 3840}
+# 贴图玻璃虚化边框：默认开启，默认仅上边框；四边可选，虚化带按逻辑像素计宽
+GLASS_SIDES = ('top', 'bottom', 'left', 'right')
+GLASS_SIDES_DEFAULT = ['top']
+GLASS_MARGIN = 8
+GLASS_RADIUS = 6
+# 旧版默认四边全开；旧配置无自定义标记时按新默认（仅上边框）处理
+GLASS_OLD_DEFAULT_SIDES = ['top', 'bottom', 'left', 'right']
+# 悬停浮窗禁用后，热键临时唤出停留秒数
+HOVER_HOTKEY_PREVIEW_SEC = 4.0
+# 任务栏左右偏移按屏幕逻辑宽度比例保存，跨电脑/DPI/字体保持一致
+TASKBAR_OFFSET_SPECS = {
+    'left': ('taskbar_offset_x', 'taskbar_offset_x_ratio', 96),
+    'right': ('taskbar_offset_right', 'taskbar_offset_right_ratio', 220),
+}
+# 其余屏幕尺寸类设置按屏幕比例保存：键 -> (比例键, 轴向, 最小, 最大)
+RATIO_FIELD_SPECS = {
+    'hover_width': ('hover_width_ratio', 'w', 160, 1600),
+    'hover_height': ('hover_height_ratio', 'h', 60, 1200),
+    'settings_width': ('settings_width_ratio', 'w', 520, 4000),
+    'settings_height': ('settings_height_ratio', 'h', 400, 3000),
+}
+# 悬停浮窗「背景单独透明」默认关闭；默认显示与 Windows 菜单栏一致的灰白背景板
+HOVER_BG_TRANSPARENT_DEFAULT = False
+# 「背景单独透明」关闭时默认 100% 不透明背景板；旧版默认 50% 自动迁移
+HOVER_OPACITY_DEFAULT = 100
+# 贴图滚轮平滑缩放动画时长（毫秒）
+PIN_ZOOM_ANIM_MS = 220
+# 下拉框弹出列表默认最多显示行数（超出部分上下滑动）
+COMBO_MAX_ROWS = 5
+# 测试可注入的屏幕缩放覆盖值；None 时按贴图所在屏幕实际 DPI 计算
+PIN_SCREEN_DPR_OVERRIDE = None
+# 原生 1:1 截图（未做超清放大）与超清母版签名，用于贴图 100% 显示时保持原界面锐度
+LAST_CAPTURE_NATIVE = None
+LAST_CAPTURE_HI_SIG = None
+LAST_CAPTURE_HI_IMG = None
+LAST_CAPTURE_HI_KEY = None
+
 # 标注样式预设颜色：红、黄、蓝、黑、白（可通过颜色代码自行替换）
 PRESET_ANNOTATION_COLORS = ['#FF0000', '#FFD400', '#2E7BFF', '#000000', '#FFFFFF']
 OLD_ANNOTATION_COLORS = [
@@ -61,6 +102,70 @@ OLD_ANNOTATION_COLORS = [
     '#9B59B6', '#FFFFFF', '#1B1B1F',
 ]
 OLD_TOOLBAR_FOLDED = ['grow', 'shrink', 'clear']
+# 截图工具栏默认折叠项：椭圆 / 保存 / 取消收进最右 » 折叠面板，主条只留常用按钮
+DEFAULT_TOOLBAR_FOLDED = ['ellipse', 'save', 'cancel']
+
+
+def _normalized_glass_sides(value):
+    """把配置中的虚化边规范化为 top/bottom/left/right 子集（保持固定顺序）。"""
+    if value is None:
+        return list(GLASS_SIDES_DEFAULT)
+    if isinstance(value, str):
+        items = re.split(r'[,;\s]+', value)
+    else:
+        try:
+            items = list(value)
+        except TypeError:
+            items = []
+    picked = set()
+    for s in items:
+        k = str(s).strip().lower()
+        if k in GLASS_SIDES:
+            picked.add(k)
+    return [k for k in GLASS_SIDES if k in picked]
+
+
+def _glass_margins(cfg=None):
+    """返回贴图玻璃虚化边框 (上, 下, 左, 右) 的逻辑像素边宽。"""
+    if cfg is None:
+        return (0, 0, 0, 0)
+    try:
+        enabled = bool(cfg.get('pin_glass_border', True))
+    except Exception:
+        enabled = True
+    if not enabled:
+        return (0, 0, 0, 0)
+    try:
+        sides = _normalized_glass_sides(cfg.get('pin_glass_sides',
+                                                GLASS_SIDES_DEFAULT))
+    except Exception:
+        sides = list(GLASS_SIDES_DEFAULT)
+    m = GLASS_MARGIN
+    return (m if 'top' in sides else 0,
+            m if 'bottom' in sides else 0,
+            m if 'left' in sides else 0,
+            m if 'right' in sides else 0)
+
+
+def _native_for_pixmap(pm):
+    """若 pm 是最近一次超清截图母版，返回对应的原生 1:1 截图 QPixmap。"""
+    if (LAST_CAPTURE_NATIVE is None or LAST_CAPTURE_HI_SIG is None
+            or pm is None or pm.isNull()):
+        return None
+    hi_w, hi_h = LAST_CAPTURE_HI_SIG[0], LAST_CAPTURE_HI_SIG[1]
+    if (pm.width(), pm.height()) != (hi_w, hi_h):
+        return None
+    if LAST_CAPTURE_HI_KEY is not None and pm.cacheKey() == LAST_CAPTURE_HI_KEY:
+        return LAST_CAPTURE_NATIVE
+    if LAST_CAPTURE_HI_IMG is not None:
+        try:
+            cur = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+            ref = LAST_CAPTURE_HI_IMG.convertToFormat(QImage.Format_ARGB32)
+            if cur == ref:
+                return LAST_CAPTURE_NATIVE
+        except Exception:
+            return None
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -87,6 +192,301 @@ def enable_dpi_awareness():
         pass
 
 
+_AURA_QSS = None
+_AURA_MARK = '/* snipaste-aura */'
+
+
+def _ui_check_asset():
+    """生成勾选框用的白色对勾 PNG（一次生成，进程内复用）。"""
+    path = os.path.join(tempfile.gettempdir(), 'SnipasteFusion_check.png')
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) < 64:
+            img = QImage(16, 16, QImage.Format_ARGB32)
+            img.fill(Qt.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(QColor('#FFFFFF'), 2.0, Qt.SolidLine, Qt.RoundCap,
+                       Qt.RoundJoin)
+            p.setPen(pen)
+            p.drawPolyline(QPolygonF([QPointF(3.2, 8.3), QPointF(6.6, 11.6),
+                                      QPointF(12.8, 4.6)]))
+            p.end()
+            if not img.save(path, 'PNG'):
+                return None
+        return path.replace('\\', '/')
+    except Exception:
+        return None
+
+
+
+def _ui_radio_asset():
+    """生成单选选中态的蓝色圆点 PNG，保证外层圆环为正圆且有实心内点。"""
+    path = os.path.join(tempfile.gettempdir(), 'SnipasteFusion_radio.png')
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) < 64:
+            img = QImage(16, 16, QImage.Format_ARGB32)
+            img.fill(Qt.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor('#2F6FED'))
+            p.drawEllipse(QRectF(3.5, 3.5, 9.0, 9.0))
+            p.end()
+            if not img.save(path, 'PNG'):
+                return None
+        return path.replace('\\', '/')
+    except Exception:
+        return None
+
+
+def _ui_arrow_asset(up=False):
+    """生成下拉框 / 数值框用的小箭头 PNG（上下各一份，进程内复用）。"""
+    name = 'SnipasteFusion_arrow_up.png' if up else 'SnipasteFusion_arrow_down.png'
+    path = os.path.join(tempfile.gettempdir(), name)
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) < 48:
+            img = QImage(16, 16, QImage.Format_ARGB32)
+            img.fill(Qt.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing, True)
+            pen = QPen(QColor('#5B6B84'), 1.8, Qt.SolidLine, Qt.RoundCap,
+                       Qt.RoundJoin)
+            p.setPen(pen)
+            if up:
+                pts = [QPointF(3.5, 10.0), QPointF(8.0, 5.5),
+                       QPointF(12.5, 10.0)]
+            else:
+                pts = [QPointF(3.5, 6.0), QPointF(8.0, 10.5),
+                       QPointF(12.5, 6.0)]
+            p.drawPolyline(QPolygonF(pts))
+            p.end()
+            if not img.save(path, 'PNG'):
+                return None
+        return path.replace('\\', '/')
+    except Exception:
+        return None
+
+
+def _theme_qss():
+    """现代浅色卡片式界面样式，追加在原主题之后统一圆角 / 配色 / 间距。
+
+    保留原主题的 SpinBox 箭头图片规则，仅补全视觉层级与选中态对勾，
+    避免文字、按钮与输入框互相遮挡。
+    """
+    global _AURA_QSS
+    if _AURA_QSS is not None:
+        return _AURA_QSS
+    check = _ui_check_asset()
+    check_rule = (' image: url("%s");' % check) if check else ''
+    dot = _ui_radio_asset()
+    dot_rule = (' image: url("%s");' % dot) if dot else ''
+    arr_down = _ui_arrow_asset(False)
+    arr_up = _ui_arrow_asset(True)
+    qss = r"""
+QDialog#settingsDialog { background:#EEF3FA; }
+QDialog#settingsDialog QTabWidget { background:transparent; }
+QTabWidget::pane { border:1px solid #DCE5F2; border-radius:11px; background:#FFFFFF; }
+QTabBar { background:transparent; }
+QTabBar::tab { background:transparent; color:#5B6B84; padding:8px 15px;
+   margin:0 3px 8px 0; border:1px solid transparent; border-radius:8px;
+   font-weight:500; }
+QTabBar::tab:hover { background:#E3ECFA; color:#1D4ED8; }
+QTabBar::tab:selected { background:#FFFFFF; color:#1D4ED8;
+   border:1px solid #D6E2F5; border-bottom:2px solid #2F6FED; font-weight:600; }
+QGroupBox { background:#FFFFFF; border:1px solid #E1E8F3; border-radius:11px;
+   margin-top:18px; padding:24px 16px 16px 16px; color:#334155; }
+QGroupBox::title { subcontrol-origin:margin; subcontrol-position:top left;
+   left:14px; padding:0 8px; color:#1D4ED8; background:#FFFFFF; font-weight:600; }
+QLabel { color:#334155; }
+QPushButton { background:#FFFFFF; color:#243044; border:1px solid #CFDAEA;
+   border-radius:8px; padding:5px 12px; min-height:22px; font-size:12px;
+   font-weight:500; text-align:center; }
+QPushButton:hover { background:#F1F6FF; border-color:#8FB5F8; color:#1D4ED8; }
+QPushButton:pressed { background:#E0EBFF; border-color:#5B8DF0; }
+QPushButton:focus { border-color:#4C86F5; }
+QPushButton:disabled { background:#F4F6FA; color:#A0AEC0;
+   border-color:#E2E8F0; }
+QLineEdit, QComboBox, QListWidget { background:#FFFFFF; color:#243044;
+   border:1px solid #CFDAEA; border-radius:8px; padding:2px 10px;
+   min-height:20px; selection-background-color:#BFDBFE;
+   selection-color:#1E3A8A; }
+QLineEdit:hover, QComboBox:hover, QListWidget:hover { border-color:#AFC2DF; }
+QLineEdit:focus, QComboBox:focus, QListWidget:focus { border:1px solid #4C86F5; }
+QComboBox { padding:2px 30px 2px 10px; }
+QComboBox::drop-down { subcontrol-origin:border; subcontrol-position:top right;
+   width:26px; border:none; border-left:1px solid #E3EAF5;
+   border-top-right-radius:7px; border-bottom-right-radius:7px;
+   background:#F5F8FD; }
+QComboBox::drop-down:hover { background:#E3EDFF; }
+QComboBox::drop-down:pressed { background:#CFE0FF; }
+QComboBox::down-arrow { image:url("__ARROW_DOWN__"); width:11px; height:11px; }
+QComboBox QAbstractItemView { background:#FFFFFF; color:#243044;
+   border:1px solid #CFDAEA; border-radius:8px; padding:4px;
+   outline:0; selection-background-color:#EAF2FF; selection-color:#1D4ED8; }
+QComboBox QAbstractItemView::item { min-height:28px; padding:2px 8px;
+   border-radius:6px; color:#243044; }
+QComboBox QAbstractItemView::item:hover { background:#F3F7FF; color:#1D4ED8; }
+QComboBox QAbstractItemView::item:selected { background:#EAF2FF; color:#1D4ED8; }
+QSpinBox { border:1px solid #CFDAEA; border-radius:8px;
+   padding:2px 26px 2px 10px; min-height:20px; }
+QSpinBox:hover { border-color:#AFC2DF; }
+QSpinBox:focus { border-color:#4C86F5; }
+QSpinBox::up-button, QSpinBox::down-button { width:18px; margin:0;
+   background:#F5F8FD; subcontrol-origin:border; }
+QSpinBox::up-button { subcontrol-position:top right; border:none;
+   border-left:1px solid #E3EAF5; border-top-right-radius:7px; }
+QSpinBox::down-button { subcontrol-position:bottom right; border:none;
+   border-left:1px solid #E3EAF5; border-bottom-right-radius:7px; }
+QSpinBox::up-button:hover, QSpinBox::down-button:hover { background:#E3EDFF; }
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed { background:#CFE0FF; }
+QSpinBox::up-arrow { image:url("__ARROW_UP__"); width:9px; height:9px; }
+QSpinBox::down-arrow { image:url("__ARROW_DOWN__"); width:9px; height:9px; }
+QCheckBox { spacing:8px; padding:2px 0; color:#334155; }
+QCheckBox::indicator { width:16px; height:16px; border:1px solid #C3CFE0;
+   border-radius:4px; background:#FFFFFF; }
+QCheckBox::indicator:hover { border-color:#5D8FF2; background:#F2F7FF; }
+QCheckBox::indicator:checked { border:1px solid #2F6FED; background:#2F6FED;__CHECK__ }
+QCheckBox::indicator:checked:hover { border-color:#1D4ED8; background:#1D4ED8; }
+QCheckBox::indicator:disabled { background:#F1F4F9; border-color:#DCE3EE; }
+QCheckBox:disabled { color:#94A3B8; }
+QRadioButton { spacing:8px; padding:4px 8px 4px 0; color:#334155;
+   font-weight:500; }
+QRadioButton:checked { color:#1D4ED8; font-weight:600; }
+QRadioButton::indicator { width:16px; height:16px; border:2px solid #C3CFE0;
+   border-radius:10px; background:#FFFFFF; }
+QRadioButton::indicator:hover { border-color:#5D8FF2; background:#F2F7FF; }
+QRadioButton::indicator:checked { border:2px solid #2F6FED; background:#FFFFFF;__RADIO__ }
+QRadioButton::indicator:checked:hover { border-color:#1D4ED8; background:#FFFFFF; }
+QRadioButton::indicator:disabled { background:#F1F4F9; border-color:#DCE3EE; }
+QRadioButton:disabled { color:#94A3B8; }
+QListWidget { padding:4px; outline:0; }
+QListWidget::item { padding:6px 8px; border-radius:6px; margin:1px 0; }
+QListWidget::item:hover { background:#F3F7FF; }
+QListWidget::item:selected { background:#E8F1FF; color:#1D4ED8; }
+QScrollBar:vertical { background:transparent; width:10px; margin:2px 1px 2px 0; }
+QScrollBar::handle:vertical { background:#C6D2E4; border-radius:4px;
+   min-height:36px; margin:0 1px; }
+QScrollBar::handle:vertical:hover { background:#9FB4D4; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0;
+   background:transparent; border:none; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
+QScrollBar:horizontal { background:transparent; height:10px; margin:0 2px 1px 2px; }
+QScrollBar::handle:horizontal { background:#C6D2E4; border-radius:4px;
+   min-width:36px; margin:1px 0; }
+QScrollBar::handle:horizontal:hover { background:#9FB4D4; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width:0;
+   background:transparent; border:none; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background:transparent; }
+QMenu { background:#FFFFFF; border:1px solid #DCE5F2; border-radius:9px; padding:6px; }
+QMenu::item { padding:6px 24px 6px 12px; border-radius:6px; color:#243044; }
+QMenu::item:selected { background:#EEF5FF; color:#1D4ED8; }
+QMenu::separator { height:1px; background:#E6EDF7; margin:5px 8px; }
+QToolTip { background:#1E293B; color:#F8FAFC; border:1px solid #1E293B;
+   padding:5px 8px; }
+QPushButton[layoutChoice="true"] { text-align:center; border-radius:8px;
+   padding:5px 11px; }
+QPushButton[layoutChoice="true"]:checked { background:#EAF2FF; color:#1D4ED8;
+   border:1px solid #7AA7F7; font-weight:600; }
+QPushButton[sourceId] { background:#FFFFFF; color:#3C4657;
+   border:1px solid #D5DFEE; border-radius:8px; padding:5px 10px;
+   font-weight:500; }
+QPushButton[sourceId]:hover { background:#F3F7FF; border-color:#8FB5F8;
+   color:#1D4ED8; }
+QPushButton[sourceId]:checked { background:#EAF2FF; color:#1D4ED8;
+   border:1px solid #4C86F5; font-weight:600; }
+QPushButton#probeBtn { background:#2F6FED; color:#FFFFFF; border:1px solid #2F6FED;
+   border-radius:8px; font-weight:600; }
+QPushButton#probeBtn:hover { background:#245FD4; border-color:#245FD4; color:#FFFFFF; }
+QPushButton#probeBtn:disabled { background:#F1F4F9; color:#A0AEC0;
+   border-color:#E2E8F0; }
+QPushButton[hotkeyCapture="true"] { text-align:center; padding:5px 11px;
+   min-width:110px; }
+QPushButton[hotkeyCapture="true"]:checked { background:#EAF2FF;
+   border:1px solid #4C86F5; color:#1D4ED8; font-weight:600; }
+QPushButton[hotkeyRestore="true"] { text-align:center; padding:5px 11px; }
+QPushButton[leftText="true"] { text-align:center; }
+QPushButton[compactButton="true"] { padding:4px 10px; }
+QPushButton[miniReset="true"] { padding:4px 9px; color:#1D4ED8;
+   background:#F7FAFF; border-color:#CBDCF7; font-weight:500; }
+QPushButton[miniReset="true"]:hover { background:#EAF2FF;
+   border-color:#7AA7F7; color:#1D4ED8; }
+QPushButton[miniReset="true"]:pressed { background:#DCE8FF; }
+
+/* 任务栏/悬停/关于/自选页统一使用 #taskbarPage 作用域，覆盖旧页面级规则 */
+#taskbarPage { background:#FFFFFF; }
+#taskbarPage QGroupBox { background:#FFFFFF; border:1px solid #E1E8F3;
+   border-radius:11px; margin-top:18px; padding:24px 16px 16px 16px; }
+#taskbarPage QGroupBox::title { left:14px; padding:0 8px; color:#1D4ED8;
+   background:#FFFFFF; font-weight:600; }
+#taskbarPage QPushButton { background:#FFFFFF; color:#243044;
+   border:1px solid #CFDAEA; border-radius:8px; padding:5px 12px;
+   min-height:22px; font-size:12px; font-weight:500; text-align:center; }
+#taskbarPage QPushButton:hover { background:#F1F6FF; border-color:#8FB5F8;
+   color:#1D4ED8; }
+#taskbarPage QPushButton:pressed { background:#E0EBFF; border-color:#5B8DF0; }
+#taskbarPage QPushButton:focus { border-color:#4C86F5; }
+#taskbarPage QPushButton:disabled { background:#F4F6FA; color:#A0AEC0;
+   border-color:#E2E8F0; }
+#taskbarPage QComboBox, #taskbarPage QLineEdit { background:#FFFFFF;
+   color:#243044; border:1px solid #CFDAEA; border-radius:8px;
+   padding:2px 10px; min-height:20px; }
+#taskbarPage QComboBox { padding:2px 30px 2px 10px; }
+#taskbarPage QComboBox:hover, #taskbarPage QLineEdit:hover { border-color:#AFC2DF; }
+#taskbarPage QComboBox:focus, #taskbarPage QLineEdit:focus { border-color:#4C86F5; }
+#taskbarPage QComboBox::drop-down { subcontrol-origin:border;
+   subcontrol-position:top right; width:26px; border:none;
+   border-left:1px solid #E3EAF5; border-top-right-radius:7px;
+   border-bottom-right-radius:7px; background:#F5F8FD; }
+#taskbarPage QComboBox::drop-down:hover { background:#E3EDFF; }
+#taskbarPage QComboBox::down-arrow { image:url("__ARROW_DOWN__");
+   width:11px; height:11px; }
+#taskbarPage QSpinBox { background:#FFFFFF; color:#243044;
+   border:1px solid #CFDAEA; border-radius:8px; padding:2px 26px 2px 10px;
+   min-height:20px; min-width:84px; }
+#taskbarPage QPushButton[miniReset="true"] { padding:4px 9px; color:#1D4ED8;
+   background:#F7FAFF; border-color:#CBDCF7; }
+#taskbarPage QSpinBox:hover { border-color:#AFC2DF; }
+#taskbarPage QSpinBox:focus { border-color:#4C86F5; }
+#taskbarPage QPushButton[layoutChoice="true"] { text-align:center;
+   min-height:22px; padding:5px 11px; border-radius:8px; }
+#taskbarPage QPushButton[layoutChoice="true"]:checked { background:#EAF2FF;
+   color:#1D4ED8; border:1px solid #7AA7F7; font-weight:600; }
+#taskbarPage QPushButton[sourceId] { background:#FFFFFF; color:#3C4657;
+   border:1px solid #D5DFEE; border-radius:8px; padding:5px 10px;
+   font-weight:500; text-align:center; }
+#taskbarPage QPushButton[sourceId]:hover { background:#F3F7FF;
+   border-color:#8FB5F8; color:#1D4ED8; }
+#taskbarPage QPushButton[sourceId]:checked { background:#EAF2FF; color:#1D4ED8;
+   border:1px solid #4C86F5; font-weight:600; }
+#taskbarPage QPushButton#probeBtn { background:#2F6FED; color:#FFFFFF;
+   border:1px solid #2F6FED; border-radius:8px; font-weight:600;
+   text-align:center; }
+#taskbarPage QPushButton#probeBtn:hover { background:#245FD4;
+   border-color:#245FD4; color:#FFFFFF; }
+#taskbarPage QPushButton#probeBtn:disabled { background:#F1F4F9; color:#A0AEC0;
+   border-color:#E2E8F0; }
+#taskbarPage QPushButton[hotkeyCapture="true"] { text-align:center;
+   padding:5px 11px; min-width:110px; }
+#taskbarPage QPushButton[hotkeyCapture="true"]:checked { background:#EAF2FF;
+   border:1px solid #4C86F5; color:#1D4ED8; font-weight:600; }
+#taskbarPage QPushButton[hotkeyRestore="true"] { text-align:center;
+   padding:5px 11px; }
+""".replace('__CHECK__', check_rule).replace('__RADIO__', dot_rule) \
+    .replace('__ARROW_DOWN__', arr_down or '').replace('__ARROW_UP__', arr_up or '')
+    _AURA_QSS = '\n%s\n%s' % (_AURA_MARK, qss)
+    return _AURA_QSS
+
+
+def _apply_theme(widget):
+    """给使用局部样式表的窗口追加统一主题（不重复追加）。"""
+    if widget is None:
+        return
+    cur = widget.styleSheet() or ''
+    if _AURA_MARK in cur:
+        return
+    widget.setStyleSheet(cur + _theme_qss())
+
+
 def init_app_style(app):
     """在 QApplication 创建后、Controller 创建前统一字体与应用样式。"""
     try:
@@ -102,12 +502,132 @@ def init_app_style(app):
         'QSpinBox, QCheckBox, QRadioButton, QMenu {'
         ' font-family: "Microsoft YaHei UI"; font-size: 12px; }\n'
     )
-    if extra.strip() not in app.styleSheet():
-        app.setStyleSheet((app.styleSheet() or '') + extra)
+    cur = app.styleSheet() or ''
+    if extra.strip() not in cur:
+        cur += extra
+    if _AURA_MARK not in cur:
+        cur += _theme_qss()
+    app.setStyleSheet(cur)
     if not getattr(app, '_snipaste_ui_filter_installed', False):
         app._snipaste_ui_filter = _UiAdaptiveFilter(app)
         app.installEventFilter(app._snipaste_ui_filter)
         app._snipaste_ui_filter_installed = True
+    if not getattr(app, '_snipaste_input_filter_installed', False):
+        app._snipaste_input_filter = _InputPolishFilter(app)
+        app.installEventFilter(app._snipaste_input_filter)
+        app._snipaste_input_filter_installed = True
+
+
+# ---------------------------------------------------------------------------
+# 全中文美化调色板：替换系统原生 QColorDialog，并在截图启动时自动收起
+# ---------------------------------------------------------------------------
+_COLOR_DIALOG_ZH = {
+    '&Basic colors': '基本颜色',
+    '&Custom colors': '自定义颜色',
+    '&Pick Screen Color': '屏幕取色',
+    '&Add to Custom Colors': '添加到自定义颜色',
+    'Hu&e:': '色相 (H)：',
+    '&Sat:': '饱和度 (S)：',
+    '&Val:': '亮度 (V)：',
+    '&Red:': '红色 (R)：',
+    '&Green:': '绿色 (G)：',
+    'Bl&ue:': '蓝色 (B)：',
+    'A&lpha channel:': '透明度 (A)：',
+    '&HTML:': '十六进制：',
+    'OK': '确定',
+    'Cancel': '取消',
+}
+_COLOR_DIALOG_QSS = r"""
+QColorDialog { background:#EEF3FA; }
+QColorDialog QLabel { color:#334155; }
+QColorDialog QPushButton { background:#FFFFFF; color:#243044;
+   border:1px solid #CFDAEA; border-radius:8px; padding:5px 12px;
+   min-height:24px; font-size:12px; }
+QColorDialog QPushButton:hover { background:#F1F6FF; border-color:#8FB5F8;
+   color:#1D4ED8; }
+QColorDialog QPushButton:default { background:#2F6FED; color:#FFFFFF;
+   border:1px solid #2F6FED; font-weight:600; }
+QColorDialog QPushButton:default:hover { background:#245FD4; color:#FFFFFF; }
+QColorDialog QLineEdit, QColorDialog QSpinBox { background:#FFFFFF;
+   color:#243044; border:1px solid #CFDAEA; border-radius:7px;
+   padding:3px 8px; min-height:22px; selection-background-color:#BFDBFE; }
+QColorDialog QLineEdit:focus, QColorDialog QSpinBox:focus {
+   border:1px solid #4C86F5; }
+"""
+_ACTIVE_COLOR_DIALOGS = []
+
+
+class _FusionColorDialog(QColorDialog):
+    """非原生、全中文、与设置窗口同风格的调色板。"""
+
+    def __init__(self, initial=Qt.white, parent=None):
+        super().__init__(initial, parent)
+        self.setOption(QColorDialog.DontUseNativeDialog, True)
+        self.setWindowTitle('选择颜色')
+        self.setAttribute(Qt.WA_DeleteOnClose, False)
+        self.setStyleSheet(_theme_qss() + _COLOR_DIALOG_QSS)
+        for w in self.findChildren(QWidget):
+            txt = w.text() if hasattr(w, 'text') else ''
+            zh = _COLOR_DIALOG_ZH.get(txt)
+            if zh and hasattr(w, 'setText'):
+                w.setText(zh)
+            if isinstance(w, QLabel) and zh == '透明度 (A)：':
+                w.hide()
+        if self not in _ACTIVE_COLOR_DIALOGS:
+            _ACTIVE_COLOR_DIALOGS.append(self)
+
+    def done(self, result):
+        try:
+            _ACTIVE_COLOR_DIALOGS.remove(self)
+        except ValueError:
+            pass
+        super().done(result)
+
+    def closeEvent(self, e):
+        try:
+            _ACTIVE_COLOR_DIALOGS.remove(self)
+        except ValueError:
+            pass
+        super().closeEvent(e)
+
+
+def _close_active_color_dialogs():
+    """启动截图前关闭所有调色板，释放模态输入抓取，避免遮罩无法框选。"""
+    for dlg in list(_ACTIVE_COLOR_DIALOGS):
+        try:
+            dlg.reject()
+        except Exception:
+            try:
+                dlg.close()
+            except Exception:
+                pass
+    _ACTIVE_COLOR_DIALOGS.clear()
+
+
+def _patch_color_dialog():
+    """全局替换 QColorDialog.getColor：所有设置颜色入口统一使用中文调色板。"""
+    def _fusion_get_color(initial=Qt.white, parent=None, title='',
+                          options=QColorDialog.ColorDialogOptions()):
+        init = initial if isinstance(initial, QColor) else QColor(initial)
+        dlg = _FusionColorDialog(init, parent)
+        dlg.setWindowTitle(title if title and title != '选择颜色' else '选择颜色')
+        try:
+            dlg.setOptions(options)
+        except Exception:
+            pass
+        dlg.setOption(QColorDialog.DontUseNativeDialog, True)
+        try:
+            if dlg.exec() == QColorDialog.Accepted:
+                return dlg.selectedColor()
+            return QColor()
+        finally:
+            try:
+                _ACTIVE_COLOR_DIALOGS.remove(dlg)
+            except ValueError:
+                pass
+            dlg.deleteLater()
+
+    QColorDialog.getColor = staticmethod(_fusion_get_color)
 
 
 def _text_to_pin_pixmap(text):
@@ -162,8 +682,10 @@ def patch_main():
     # 悬停浮窗自定义位置以屏幕逻辑坐标比例保存，跨电脑/分辨率/缩放一致
     config_mod.DEFAULTS.setdefault('hover_pos_ratio_x', None)
     config_mod.DEFAULTS.setdefault('hover_pos_ratio_y', None)
-    # 截图工具栏默认全部不收进折叠面板
-    config_mod.DEFAULTS['toolbar_folded'] = []
+    # 截图工具栏默认折叠项：椭圆 / 保存 / 取消收进 » 折叠面板
+    config_mod.DEFAULTS['toolbar_folded'] = list(DEFAULT_TOOLBAR_FOLDED)
+    # 虚线框选：默认不勾选，开启后矩形 / 椭圆按虚线绘制
+    config_mod.DEFAULTS.setdefault('annotation_dashed', False)
     # 标注样式预设颜色：红、黄、蓝、黑、白 5 个，可输入颜色代码替换
     config_mod.DEFAULTS['annotation_colors'] = list(PRESET_ANNOTATION_COLORS)
     config_mod.ANNOTATION_COLORS_DEFAULT = list(PRESET_ANNOTATION_COLORS)
@@ -171,6 +693,24 @@ def patch_main():
     # 截图清晰度档位（默认 2K 超清）；纯文字转图片贴图开关默认关闭
     config_mod.DEFAULTS.setdefault('capture_quality', CAPTURE_QUALITY_DEFAULT)
     config_mod.DEFAULTS.setdefault('text_to_image_pin', False)
+    # 贴图玻璃虚化边框：默认开启，默认仅上边框虚化
+    config_mod.DEFAULTS.setdefault('pin_glass_border', True)
+    config_mod.DEFAULTS.setdefault('pin_glass_sides', list(GLASS_SIDES_DEFAULT))
+    config_mod.DEFAULTS.setdefault('pin_glass_sides_custom', False)
+    # 贴图滚轮缩放基准：cursor = 鼠标所在点（默认）；topleft = 贴图左上角
+    config_mod.DEFAULTS.setdefault('pin_zoom_anchor', 'cursor')
+    # 任务栏左右偏移的屏幕宽度比例（跨电脑、跨缩放一致）
+    config_mod.DEFAULTS.setdefault('taskbar_offset_x_ratio', None)
+    config_mod.DEFAULTS.setdefault('taskbar_offset_right_ratio', None)
+    config_mod.DEFAULTS.setdefault('hover_hotkey_preview_sec',
+                                   HOVER_HOTKEY_PREVIEW_SEC)
+    # 尺寸类设置的屏幕比例键；悬停浮窗「背景单独透明」默认关闭
+    for _spec in RATIO_FIELD_SPECS.values():
+        config_mod.DEFAULTS.setdefault(_spec[0], None)
+    config_mod.DEFAULTS.setdefault('hover_bg_transparent',
+                                   HOVER_BG_TRANSPARENT_DEFAULT)
+    config_mod.DEFAULTS['hover_opacity'] = HOVER_OPACITY_DEFAULT
+    config_mod.DEFAULTS.setdefault('hover_opacity_custom', False)
 
     orig_pin_clipboard = main_mod.Controller.pin_clipboard
 
@@ -198,8 +738,31 @@ def patch_main():
 
     def cfg_get(self, key, default=None):
         v = orig_cfg_get(self, key, default)
-        if key == 'toolbar_folded' and list(v or []) == OLD_TOOLBAR_FOLDED:
-            return []
+        if key in RATIO_FIELD_SPECS:
+            spec = RATIO_FIELD_SPECS[key]
+            ratio = self.data.get(spec[0])
+            if isinstance(ratio, (int, float)) and ratio > 0:
+                return max(spec[2], min(spec[3], int(round(
+                    float(ratio) * _screen_dim(spec[1])))))
+            try:
+                return max(spec[2], min(spec[3], int(v)))
+            except (TypeError, ValueError):
+                return v
+        if key == 'hover_opacity':
+            # 旧版默认整窗 50% 透明导致背景看起来「未开启透明也透明」；
+            # 未手动改过不透明度的旧配置迁移为 100% 灰白背景板
+            if (not bool(self.data.get('hover_opacity_custom', False))
+                    and v == 50):
+                return HOVER_OPACITY_DEFAULT
+            return v
+        if key == 'toolbar_folded':
+            if list(v or []) == OLD_TOOLBAR_FOLDED:
+                # 旧版默认折叠项迁移为当前默认（椭圆 / 保存 / 取消收进折叠面板）
+                return list(DEFAULT_TOOLBAR_FOLDED)
+            # 历史版本曾把默认折叠项置空；为空时同样按当前默认处理
+            if not list(v or []):
+                return list(DEFAULT_TOOLBAR_FOLDED)
+            return list(v or [])
         if key == 'annotation_colors':
             cols = list(v or [])
             norm = [str(c).strip().upper() for c in cols
@@ -209,9 +772,90 @@ def patch_main():
             return norm[:5]
         if key == 'annotation_color' and str(v or '').upper() == '#E94242':
             return PRESET_ANNOTATION_COLORS[0]
+        if key == 'pin_glass_sides':
+            sides = _normalized_glass_sides(
+                v if v is not None else GLASS_SIDES_DEFAULT)
+            # 旧版默认四边全开：未在设置页手动改过时迁移为新默认（仅上边框）
+            if (sides == GLASS_OLD_DEFAULT_SIDES
+                    and not bool(self.data.get('pin_glass_sides_custom', False))):
+                return list(GLASS_SIDES_DEFAULT)
+            return sides
         return v
 
     config_mod.Config.get = cfg_get
+
+    orig_cfg_set = config_mod.Config.set
+
+    def cfg_set(self, key, value, notify=True):
+        if key in RATIO_FIELD_SPECS:
+            spec = RATIO_FIELD_SPECS[key]
+            try:
+                px = int(round(float(value)))
+            except (TypeError, ValueError):
+                return orig_cfg_set(self, key, value, notify)
+            px, ratio = _ratio_clamped(spec, px)
+            self.data[spec[0]] = ratio
+            if self.data.get(key) == px:
+                self.save()
+                if notify:
+                    self.changed.emit(key, px)
+                return None
+            return orig_cfg_set(self, key, px, notify)
+        if key in ('taskbar_offset_x', 'taskbar_offset_right'):
+            try:
+                px = max(0, int(value))
+            except (TypeError, ValueError):
+                px = 0
+            ratio_key = TASKBAR_OFFSET_SPECS[
+                'left' if key == 'taskbar_offset_x' else 'right'][1]
+            width = max(1, _current_screen_width())
+            self.data[ratio_key] = round(px / float(width), 6)
+            if self.data.get(key) == px:
+                self.save()
+                if notify:
+                    self.changed.emit(key, px)
+                return None
+            return orig_cfg_set(self, key, px, notify)
+        if key == 'pin_glass_sides':
+            # 用户在设置页改动过后，不再按旧版默认值迁移
+            self.data['pin_glass_sides_custom'] = True
+        if key == 'hover_opacity':
+            # 用户在设置页改动过不透明度后，按实际值生效（含手动设回 50%）
+            self.data['hover_opacity_custom'] = True
+        return orig_cfg_set(self, key, value, notify)
+
+    config_mod.Config.set = cfg_set
+
+    orig_cfg_update = config_mod.Config.update
+
+    def cfg_update(self, mapping):
+        """批量更新：尺寸类设置同样折算并保存屏幕比例（如设置窗口 _save_size）。"""
+        if not mapping:
+            return orig_cfg_update(self, mapping)
+        m = dict(mapping)
+        for key, spec in RATIO_FIELD_SPECS.items():
+            if key not in m:
+                continue
+            try:
+                px = int(round(float(m[key])))
+            except (TypeError, ValueError):
+                m.pop(key, None)
+                continue
+            px, ratio = _ratio_clamped(spec, px)
+            m[key] = px
+            self.data[spec[0]] = ratio
+        return orig_cfg_update(self, m)
+
+    config_mod.Config.update = cfg_update
+
+    orig_capture = main_mod.Controller.capture
+
+    def capture(self, *args, **kwargs):
+        # 调色板处于模态时会截获鼠标输入，导致截图遮罩无法框选；先自动收起
+        _close_active_color_dialogs()
+        return orig_capture(self, *args, **kwargs)
+
+    main_mod.Controller.capture = capture
 
     orig_run = main_mod.run
 
@@ -225,7 +869,27 @@ def patch_main():
 
     def ctrl_init(self, app, *args, **kwargs):
         init_app_style(app)
-        return orig_ctrl_init(self, app, *args, **kwargs)
+        ret = orig_ctrl_init(self, app, *args, **kwargs)
+        # 屏幕分辨率 / DPI / 多显示器变化后自动重新贴底，避免任务栏滞留屏外
+        dock = getattr(self, 'dock', None)
+        if dock is not None and app is not None:
+            def _on_screen_change(*_a, d=dock):
+                try:
+                    d.reanchor()
+                except Exception:
+                    pass
+            scr = app.primaryScreen()
+            if scr is not None:
+                try:
+                    scr.geometryChanged.connect(_on_screen_change)
+                except Exception:
+                    pass
+            for sig in ('screenAdded', 'screenRemoved'):
+                try:
+                    getattr(app, sig).connect(_on_screen_change)
+                except Exception:
+                    pass
+        return ret
 
     main_mod.Controller.__init__ = ctrl_init
 
@@ -250,10 +914,11 @@ def patch_winapi():
         """
         if not hwnd:
             return False
-        # 右键菜单 / 颜色对话框等弹出层打开时，不重复把任务栏压到最上层，
-        # 否则会把弹出层盖住或令其瞬间失去焦点，表现为「右键没反应」。
+        # 仅右键菜单打开时暂缓置顶，避免盖住菜单；其他弹出层（悬停浮窗、
+        # 调色板等）不应阻断任务栏 Z 序重申，否则任务栏会被其他窗口盖住。
         app = QApplication.instance()
-        if app is not None and app.activePopupWidget() is not None:
+        popup = app.activePopupWidget() if app is not None else None
+        if isinstance(popup, QMenu):
             return True
         try:
             winapi_mod.user32.SetWindowPos.argtypes = [
@@ -315,8 +980,127 @@ def _logical_taskbar_height(widget=None):
                        - screen.availableGeometry().height()))
 
 
+def _current_screen_width(widget=None):
+    """当前主屏（或控件所在屏）的 Qt 逻辑宽度。"""
+    app = QApplication.instance()
+    screen = None
+    try:
+        if widget is not None and widget.screen() is not None:
+            screen = widget.screen()
+    except Exception:
+        screen = None
+    if screen is None and app is not None:
+        screen = app.primaryScreen()
+    try:
+        return max(1, int(screen.geometry().width())) if screen is not None else 1920
+    except Exception:
+        return 1920
+
+
+def _screen_dim(axis='w', widget=None):
+    """当前屏幕逻辑宽 / 高（用于把尺寸类设置换算成比例）。"""
+    app = QApplication.instance()
+    screen = None
+    try:
+        if widget is not None and widget.screen() is not None:
+            screen = widget.screen()
+    except Exception:
+        screen = None
+    if screen is None and app is not None:
+        try:
+            screen = app.primaryScreen()
+        except Exception:
+            screen = None
+    try:
+        g = screen.geometry() if screen is not None else None
+    except Exception:
+        g = None
+    if g is None:
+        return 1920 if axis == 'w' else 1080
+    val = g.width() if axis == 'w' else g.height()
+    return max(1, int(val))
+
+
+def _ratio_clamped(spec, value):
+    """把像素值限制在规格范围内并折算为屏幕比例（保留 6 位小数）。"""
+    key, axis, lo, hi = spec
+    try:
+        px = int(round(float(value)))
+    except (TypeError, ValueError):
+        px = lo
+    px = max(lo, min(hi, px))
+    return px, round(px / float(_screen_dim(axis)), 6)
+
+
+def _taskbar_offset_px(cfg, side, width, persist=True):
+    """读取任务栏左侧/右侧距边缘的逻辑像素。
+
+    优先按保存的「屏幕逻辑宽度比例」换算，这样在不同分辨率、不同系统缩放
+    （100%/125%/150%…）与字体大小下，距边缘的相对位置比例保持一致；
+    旧配置没有比例时按当前屏幕宽度折算一次并写回。
+    """
+    px_key, ratio_key, default = TASKBAR_OFFSET_SPECS[side]
+    width = max(1, int(width))
+    try:
+        ratio = cfg.get(ratio_key)
+    except Exception:
+        ratio = None
+    if ratio is not None:
+        try:
+            return max(0, int(round(float(ratio) * width)))
+        except (TypeError, ValueError):
+            pass
+    try:
+        px = max(0, int(cfg.get(px_key, default)))
+    except (TypeError, ValueError):
+        px = default
+    if persist:
+        try:
+            cfg.set(ratio_key, round(px / float(width), 6), notify=False)
+        except Exception:
+            pass
+    return px
+
+
 def patch_taskbar_dock():
     import app.taskbar_dock as dock_mod
+
+    # ---- 右键菜单精简：移除「关闭窗口」「退出」两个入口 ----
+    # 注意：变量名不能与下方既有 show_menu 补丁共用（同一作用域的闭包单元
+    # 会被重新绑定导致自环），这里统一使用 _r12 后缀。
+    orig_show_menu_r12 = dock_mod.TaskbarDock._show_menu
+    _BLOCKED_MENU_TEXTS = ('关闭窗口', '退出')
+
+    def show_menu_r12(self, *args, **kwargs):
+        orig_qmenu_r12 = dock_mod.QMenu
+
+        class _FilteredMenu(orig_qmenu_r12):
+            """临时代理：构建本菜单时拦截被移除的菜单项。"""
+
+            def addAction(self, *a, **k):
+                try:
+                    for x in a[:2]:
+                        txt = None
+                        if isinstance(x, str):
+                            txt = x
+                        elif hasattr(x, 'text'):
+                            try:
+                                txt = x.text()
+                            except Exception:
+                                txt = None
+                        if isinstance(txt, str) and txt.strip() in _BLOCKED_MENU_TEXTS:
+                            return None
+                except Exception:
+                    pass
+                return super().addAction(*a, **k)
+
+        dock_mod.QMenu = _FilteredMenu
+        try:
+            return orig_show_menu_r12(self, *args, **kwargs)
+        finally:
+            dock_mod.QMenu = orig_qmenu_r12
+
+    dock_mod.TaskbarDock._show_menu = show_menu_r12
 
     def refresh_text(self):
         h = _logical_taskbar_height(self)
@@ -344,11 +1128,12 @@ def patch_taskbar_dock():
             return
         s = screen.geometry()  # 逻辑坐标
         right_side = str(self.cfg.get('taskbar_side', 'left')) == 'right'
+        width = max(1, s.width())
         if right_side:
-            offset = max(0, int(self.cfg.get('taskbar_offset_right', 220)))
+            offset = _taskbar_offset_px(self.cfg, 'right', width)
             x = s.right() - self.width() - offset
         else:
-            offset = max(0, int(self.cfg.get('taskbar_offset_x', 96)))
+            offset = _taskbar_offset_px(self.cfg, 'left', width)
             x = s.left() + offset
         x = max(s.left(), min(x, s.right() - self.width()))
 
@@ -399,10 +1184,76 @@ def patch_taskbar_dock():
         finally:
             self._menu_open = False
 
+    # 第十五轮：任务栏偶发消失自愈。Windows 在全屏切换、Explorer 重启、
+    # 锁屏恢复后可能隐藏或降级 Qt.Tool 置顶窗口；只要任务栏开关仍为开启，
+    # 每次重贴底 / 重申 Z 序 / 应用样式时都自动恢复可见并重启保活定时器。
+    orig_ensure_topmost = dock_mod.TaskbarDock._ensure_topmost
+    orig_apply_style = dock_mod.TaskbarDock.apply_style
+
+    def _dock_visible(d):
+        try:
+            return bool(d.isVisible())
+        except Exception:
+            return True
+
+    def _dock_revive(d):
+        try:
+            d.show()
+            d.raise_()
+        except Exception:
+            pass
+
+    def ensure_topmost(self):
+        enabled = bool(self.cfg.get('taskbar_enabled', True))
+        if enabled and not _dock_visible(self):
+            _dock_revive(self)
+        try:
+            return orig_ensure_topmost(self)
+        finally:
+            if enabled and not _dock_visible(self):
+                _dock_revive(self)
+
+    def apply_style(self):
+        res = orig_apply_style(self)
+        # 修复原程序样式表运算符优先级 bug：
+        # 'QWidget{background:%s;}' % 'transparent' if transparent else bg
+        # 在非透明时把整段 QSS 替换成纯颜色字符串，导致自定义背景色无反应。
+        try:
+            bg = str(self.cfg.get('taskbar_bg', 'transparent'))
+            if bg.lower() != 'transparent':
+                self.setStyleSheet(
+                    'QWidget{background:%s;} QLabel{background:transparent;}' % bg)
+        except Exception:
+            pass
+        if bool(self.cfg.get('taskbar_enabled', True)):
+            if not _dock_visible(self):
+                _dock_revive(self)
+            else:
+                try:
+                    self.raise_()
+                except Exception:
+                    pass
+            for t in ('reanchor_timer', 'topmost_timer', 'hover_timer'):
+                timer = getattr(self, t, None)
+                if timer is not None:
+                    try:
+                        if not timer.isActive():
+                            timer.start()
+                    except Exception:
+                        pass
+        return res
+
+    def reanchor_guarded(self):
+        if bool(self.cfg.get('taskbar_enabled', True)) and not _dock_visible(self):
+            _dock_revive(self)
+        return reanchor(self)
+
     dock_mod.QMenu = _MenuWithReset
     dock_mod.TaskbarDock._show_menu = show_menu
+    dock_mod.TaskbarDock._ensure_topmost = ensure_topmost
+    dock_mod.TaskbarDock.apply_style = apply_style
     dock_mod.TaskbarDock.refresh_text = refresh_text
-    dock_mod.TaskbarDock.reanchor = reanchor
+    dock_mod.TaskbarDock.reanchor = reanchor_guarded
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +1274,19 @@ def _save_hover_ratio(widget):
     widget.cfg.set('hover_pos_ratio_y', round(ry, 6))
 
 
+def _mouse_left_button_down():
+    """当前物理鼠标左键是否仍处于按下状态（原生拖动结束检测）。"""
+    if sys.platform == 'win32':
+        try:
+            return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+        except Exception:
+            pass
+    try:
+        return bool(QApplication.mouseButtons() & Qt.LeftButton)
+    except Exception:
+        return False
+
+
 def patch_hover_popup():
     import app.hover_popup as hp
 
@@ -430,15 +1294,24 @@ def patch_hover_popup():
 
     def popup_init(self, cfg):
         orig_init(self, cfg)
+        # 始终启用透明窗口属性：圆角与「背景单独透明」开关可实时切换而无需重建窗口
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        try:
+            self.scroll.viewport().setObjectName('hoverScrollViewport')
+        except Exception:
+            pass
         self._drag_origin = None
         self._drag_start = None
         self._drag_moved = False
+        self._native_drag = False
+        poll = QTimer(self)
+        poll.setInterval(30)
+        poll.timeout.connect(self._poll_native_drag)
+        self._drag_poll = poll
         app = QApplication.instance()
         if app is not None:
             app.setProperty('snipaste_config', cfg)
-        # 应用级过滤：覆盖 set_rows 动态新建的子控件，避免拖拽中途失效
-        app = QApplication.instance()
-        if app is not None:
+            # 应用级过滤：覆盖 set_rows 动态新建的子控件，避免拖拽中途失效
             app.installEventFilter(self)
 
     def place(self, dock):
@@ -462,6 +1335,35 @@ def patch_hover_popup():
         y = max(g.top(), min(y, g.bottom() - self.height()))
         self.move(x, y)
 
+    def end_native_drag(self):
+        """原生拖动结束：归位到屏幕范围内并按比例记忆位置。"""
+        poll = getattr(self, '_drag_poll', None)
+        if poll is not None:
+            poll.stop()
+        self._native_drag = False
+        origin = getattr(self, '_drag_origin', None)
+        if origin is not None and self.pos() != origin:
+            g = _hover_screen_geometry(self)
+            x = max(g.left(), min(self.x(), g.right() - self.width()))
+            y = max(g.top(), min(self.y(), g.bottom() - self.height()))
+            if (x, y) != (self.x(), self.y()):
+                self.move(x, y)
+            self._drag_moved = True
+            _save_hover_ratio(self)
+        self._drag_start = None
+        self._drag_origin = None
+        self._drag_moved = False
+
+    def poll_native_drag(self):
+        if not getattr(self, '_native_drag', False):
+            poll = getattr(self, '_drag_poll', None)
+            if poll is not None:
+                poll.stop()
+            return
+        if _mouse_left_button_down():
+            return
+        end_native_drag(self)
+
     def eventFilter(self, obj, event):
         if obj is not self and not (isinstance(obj, QWidget)
                                     and self.isAncestorOf(obj)):
@@ -469,17 +1371,42 @@ def patch_hover_popup():
         if isinstance(obj, QScrollBar):
             return False
         t = event.type()
+        if getattr(self, '_native_drag', False):
+            if t == QEvent.MouseMove:
+                return True
+            if t == QEvent.MouseButtonRelease:
+                end_native_drag(self)
+                return True
+            return super(hp.HoverQuotePopup, self).eventFilter(obj, event)
         if t == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
             if obj is self or isinstance(obj, QWidget):
-                # 抓取鼠标：拖动时即使光标短暂离开浮窗也持续收到移动事件
-                try:
-                    self.grabMouse()
-                except Exception:
-                    pass
                 self.raise_()
                 self._drag_start = event.globalPosition().toPoint()
                 self._drag_origin = self.pos()
                 self._drag_moved = False
+                # 优先交给系统原生拖动（DWM 逐帧移动，无阻塞不丢帧）；
+                # 平台不支持时回退到手动移动。
+                started = False
+                wh = self.windowHandle()
+                if wh is not None:
+                    poll = getattr(self, '_drag_poll', None)
+                    if poll is not None:
+                        poll.start()
+                    try:
+                        started = bool(wh.startSystemMove())
+                    except Exception:
+                        started = False
+                if started:
+                    self._native_drag = True
+                    return True
+                poll = getattr(self, '_drag_poll', None)
+                if poll is not None:
+                    poll.stop()
+                # 回退：抓取鼠标，拖动时即使光标短暂离开浮窗也持续收到事件
+                try:
+                    self.grabMouse()
+                except Exception:
+                    pass
                 return True
         elif t == QEvent.MouseMove and self._drag_start is not None:
             delta = event.globalPosition().toPoint() - self._drag_start
@@ -493,6 +1420,8 @@ def patch_hover_popup():
                 self.move(x, y)
             return True
         elif t == QEvent.MouseButtonRelease and self._drag_start is not None:
+            if self.pos() != self._drag_origin:
+                self._drag_moved = True
             if self._drag_moved:
                 _save_hover_ratio(self)
             try:
@@ -505,18 +1434,160 @@ def patch_hover_popup():
             return True
         return super(hp.HoverQuotePopup, self).eventFilter(obj, event)
 
+    # ---- 悬停浮窗：背景单独透明（文字自动加阴影），默认关闭 ----
+    orig_apply_style = hp.HoverQuotePopup.apply_style
+    orig_set_rows = hp.HoverQuotePopup.set_rows
+
+    def _hover_shadow(popup):
+        enabled = bool(getattr(popup, '_bg_transparent', False))
+        for lb in list(getattr(popup, '_pool', []) or []):
+            eff = lb.graphicsEffect()
+            if enabled and not lb.isHidden():
+                if not isinstance(eff, QGraphicsDropShadowEffect):
+                    eff = QGraphicsDropShadowEffect(lb)
+                    eff.setBlurRadius(5.0)
+                    eff.setOffset(0.0, 1.0)
+                    eff.setColor(QColor(0, 0, 0, 170))
+                    lb.setGraphicsEffect(eff)
+            elif eff is not None:
+                lb.setGraphicsEffect(None)
+
+    def apply_style(self):
+        transparent = bool(self.cfg.get('hover_bg_transparent',
+                                        HOVER_BG_TRANSPARENT_DEFAULT))
+        self._bg_transparent = transparent
+        orig_apply_style(self)
+        try:
+            opacity = max(0, min(100, int(self.cfg.get(
+                'hover_opacity', HOVER_OPACITY_DEFAULT))))
+        except (TypeError, ValueError):
+            opacity = HOVER_OPACITY_DEFAULT
+        bg = QColor(str(getattr(self, '_bg', '#F0F0F0') or '#F0F0F0'))
+        if not bg.isValid():
+            bg = QColor('#F0F0F0')
+        lum = 0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()
+        dark = lum < 128
+        border = ('rgba(255,255,255,80)' if dark
+                  else 'rgba(100,116,139,90)')
+        handle = ('rgba(255,255,255,160)' if dark
+                  else 'rgba(100,116,139,150)')
+        # 分层窗口按像素 alpha 命中：浮窗本体、滚动视口与页面都铺同一底色，
+        # 且 alpha 至少为 2，既保证「背景单独透明」时视觉透明，
+        # 又保证任意位置（含背景空白处）都能点击拖动而不穿透到桌面。
+        # 未开启透明时默认 alpha=255，显示与 Windows 菜单栏一致的灰白色背景板。
+        alpha = 2 if transparent else max(2, round(255 * opacity / 100.0))
+        rgba = 'rgba(%d,%d,%d,%d)' % (bg.red(), bg.green(), bg.blue(), alpha)
+        self.setStyleSheet(
+            'QWidget#hoverPopup{background:%s;'
+            'border:1px solid %s;border-radius:8px;}'
+            'QScrollArea#hoverScroll{background:%s;border:none;}'
+            'QWidget#hoverScrollViewport{background:%s;}'
+            'QWidget#hoverPage{background:%s;}'
+            'QLabel{background:transparent;}'
+            'QScrollBar:vertical{background:transparent;width:6px;margin:0;}'
+            'QScrollBar::handle:vertical{background:%s;border-radius:3px;'
+            'min-height:16px;}'
+            'QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}'
+            'QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{'
+            'background:transparent;}'
+            % (rgba, border, rgba, rgba, rgba, handle))
+        # 整窗不透明度固定 100%：背景板透明度由底色 alpha 控制，文字始终清晰，
+        # 不会因旧版「整窗 50% 透明」让默认背景看起来透明。
+        self.setWindowOpacity(1.0)
+        _hover_shadow(self)
+
+    def set_rows(self, rows):
+        orig_set_rows(self, rows)
+        if getattr(self, '_bg_transparent', False):
+            _hover_shadow(self)
+
     hp.HoverQuotePopup.__init__ = popup_init
+    hp.HoverQuotePopup.apply_style = apply_style
+    hp.HoverQuotePopup.set_rows = set_rows
     hp.HoverQuotePopup.place = place
     hp.HoverQuotePopup.eventFilter = eventFilter
+    hp.HoverQuotePopup.end_native_drag = end_native_drag
+    hp.HoverQuotePopup._poll_native_drag = poll_native_drag
 
     # 拖动期间禁止任务栏定时隐藏/重新定位浮窗，避免「拖着拖着停住」
     import app.taskbar_dock as dock_mod
     orig_tick = dock_mod.TaskbarDock._hover_tick
     orig_place_hover = dock_mod.TaskbarDock._place_hover
+    orig_toggle_hover = dock_mod.TaskbarDock.toggle_hover
+    orig_hide_hover = dock_mod.TaskbarDock._hide_hover
+
+    def _stop_transient(dock):
+        dock._hover_transient_until = 0
+        tm = getattr(dock, '_hover_transient_timer', None)
+        if tm is not None:
+            try:
+                tm.stop()
+            except Exception:
+                pass
+
+    def _preview_seconds(dock):
+        try:
+            v = float(dock.cfg.get('hover_hotkey_preview_sec',
+                                   HOVER_HOTKEY_PREVIEW_SEC))
+        except (TypeError, ValueError):
+            v = HOVER_HOTKEY_PREVIEW_SEC
+        return max(1.0, min(60.0, v))
+
+    def _on_transient_timeout(dock):
+        p = getattr(dock, 'hover_popup', None)
+        if p is not None and getattr(p, '_drag_start', None) is not None:
+            tm = getattr(dock, '_hover_transient_timer', None)
+            if tm is not None:
+                tm.start(250)
+            return
+        hide_hover(dock)
+
+    def hide_hover(self):
+        _stop_transient(self)
+        return orig_hide_hover(self)
+
+    def toggle_hover(self):
+        """全局热键显示/隐藏悬停浮窗。
+
+        启用自动悬停时：显示后固定，直到再按一次热键；
+        关闭「启用」后：热键仍可唤出浮窗，但只短暂停留数秒（默认 4 秒）后
+        自动消失，不再永久钉在桌面。
+        """
+        p = getattr(self, 'hover_popup', None)
+        if p is None:
+            return orig_toggle_hover(self)
+        if p.isVisible():
+            self._hide_hover()
+            return
+        enabled = bool(self.cfg.get('hover_enabled', True))
+        _stop_transient(self)
+        self._hover_force_until = 0
+        p.apply_style()
+        if enabled:
+            self._hover_hotkey_pinned = True
+            self._place_hover()
+            return
+        self._hover_hotkey_pinned = False
+        sec = _preview_seconds(self)
+        self._hover_transient_until = time.monotonic() + sec
+        tm = getattr(self, '_hover_transient_timer', None)
+        if tm is None:
+            tm = QTimer(self)
+            tm.setSingleShot(True)
+            tm.timeout.connect(lambda d=self: _on_transient_timeout(d))
+            self._hover_transient_timer = tm
+        tm.start(max(300, int(sec * 1000)))
+        self._place_hover()
 
     def hover_tick(self):
         p = getattr(self, 'hover_popup', None)
         if p is not None and getattr(p, '_drag_start', None) is not None:
+            return
+        until = getattr(self, '_hover_transient_until', 0) or 0
+        if until:
+            if time.monotonic() < until:
+                return
+            self._hide_hover()
             return
         return orig_tick(self)
 
@@ -524,8 +1595,17 @@ def patch_hover_popup():
         p = getattr(self, 'hover_popup', None)
         if p is not None and getattr(p, '_drag_start', None) is not None:
             return
+        # 每次浮窗显示前重读配置刷新样式：背景颜色 / 背景单独透明等
+        # 修改后立即生效，无需重启程序
+        if p is not None:
+            try:
+                p.apply_style()
+            except Exception:
+                pass
         return orig_place_hover(self)
 
+    dock_mod.TaskbarDock._hide_hover = hide_hover
+    dock_mod.TaskbarDock.toggle_hover = toggle_hover
     dock_mod.TaskbarDock._hover_tick = hover_tick
     dock_mod.TaskbarDock._place_hover = place_hover
 
@@ -535,6 +1615,11 @@ def patch_hover_popup():
 # ---------------------------------------------------------------------------
 def patch_capture():
     import app.capture as cap
+
+    cap.CaptureOverlay.BAR_QSS = (
+        str(cap.CaptureOverlay.BAR_QSS)
+        + '\nQToolButton#dashedBtn{min-width:44px;padding:2px 4px;font-size:11px;}'
+        + 'QToolButton#dashedBtn:checked{background:#4D90FE;color:white;}\n')
 
     # --- 移除 grow / shrink；在马赛克右侧增加「文字」按钮 ---
     cap.BUTTON_IDS = [
@@ -757,6 +1842,16 @@ def patch_capture():
         self.btn_solid.setToolTip('实心填充矩形 / 椭圆（再次点击取消）')
         self.btn_solid.toggled.connect(self._set_filled)
         hw.addWidget(self.btn_solid)
+
+        # 虚线样式：默认不勾选，矩形 / 椭圆等圈选类绘制虚线边框
+        self.btn_dashed = QToolButton(sb)
+        self.btn_dashed.setObjectName('dashedBtn')
+        self.btn_dashed.setText('┄ 虚线')
+        self.btn_dashed.setCheckable(True)
+        self.btn_dashed.setChecked(bool(getattr(self, 'dashed', False)))
+        self.btn_dashed.setToolTip('虚线边框矩形 / 椭圆（默认不勾选，再次点击取消）')
+        self.btn_dashed.toggled.connect(self._set_dashed)
+        hw.addWidget(self.btn_dashed)
         self._sep(hw)
         sl = QSlider(Qt.Horizontal, sb)
         sl.setObjectName('widthSlider')
@@ -777,6 +1872,35 @@ def patch_capture():
         sb.adjustSize()
         sb.hide()
         self._update_style_bar()
+
+    def _set_dashed(self, checked):
+        self.dashed = bool(checked)
+        self.cfg.set('annotation_dashed', self.dashed)
+
+    def _draw_draft(self, p):
+        """草稿虚线/实线与最终标注保持一致。"""
+        it = self._draft
+        if not it:
+            return
+        t = it.get('type')
+        dashed = bool(it.get('dashed', False)) and t in ('rect', 'ellipse')
+        style = Qt.DashLine if dashed else Qt.SolidLine
+        pen = QPen(QColor(it.get('color', '#E94242')),
+                   it.get('width', 3), style, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(QBrush(QColor(it.get('color', '#E94242')))
+                   if it.get('filled', False) and t in ('rect', 'ellipse')
+                   else QBrush(Qt.NoBrush))
+        if t in ('pen', 'mosaic'):
+            pts = it.get('points', [])
+            if len(pts) > 1:
+                p.drawPolyline(QPolygonF([QPointF(x) for x in pts]))
+        elif t == 'rect':
+            p.drawRect(QRect(it['a'], it['b']).normalized())
+        elif t == 'ellipse':
+            p.drawEllipse(QRect(it['a'], it['b']).normalized())
+        elif t == 'arrow':
+            self._draw_arrow(p, it['a'], it['b'])
 
     def _update_picker_visual(self):
         picker = getattr(self, 'color_picker', None)
@@ -858,10 +1982,10 @@ def patch_capture():
         self._color_timer.start()
 
     def _pick_color(self):
-        """自定义颜色：独立置顶对话框，避免被全屏置顶截图遮罩压在底层。"""
+        """自定义颜色：中文置顶调色板，避免被全屏置顶截图遮罩压在底层。"""
         initial = QColor(getattr(self, 'color', PRESET_ANNOTATION_COLORS[0]))
-        dlg = QColorDialog(initial)
-        dlg.setWindowTitle('标注颜色')
+        dlg = _FusionColorDialog(initial)
+        dlg.setWindowTitle('选择标注颜色')
         dlg.setWindowFlags(dlg.windowFlags() | Qt.WindowStaysOnTopHint)
         dlg.raise_()
         dlg.activateWindow()
@@ -871,6 +1995,10 @@ def patch_capture():
                 if c.isValid():
                     self._set_annotation_color(c.name())
         finally:
+            try:
+                _ACTIVE_COLOR_DIALOGS.remove(dlg)
+            except ValueError:
+                pass
             dlg.deleteLater()
 
     orig_new_item = cap.CaptureOverlay._new_item
@@ -986,7 +2114,10 @@ def patch_capture():
         """文字已改为画布内实时输入，不再弹出任何模态对话框。"""
         if getattr(self, 'tool', None) == 'text':
             return None
-        return orig_new_item(self, pos)
+        item = orig_new_item(self, pos)
+        if isinstance(item, dict) and item.get('type') in ('rect', 'ellipse'):
+            item['dashed'] = bool(getattr(self, 'dashed', False))
+        return item
 
     class _CaptureRightClickFilter(QObject):
         """覆盖截图遮罩及其工具栏子控件：任意处右键都固定取色区域。"""
@@ -1054,6 +2185,8 @@ def patch_capture():
     cap.CaptureOverlay._button_specs = _button_specs
     cap.CaptureOverlay._build_toolbar = _build_toolbar
     cap.CaptureOverlay._build_style_bar = _build_style_bar
+    cap.CaptureOverlay._set_dashed = _set_dashed
+    cap.CaptureOverlay._draw_draft = _draw_draft
     cap.CaptureOverlay._update_picker_visual = _update_picker_visual
     cap.CaptureOverlay._sample_color_at = _sample_color_at
     cap.CaptureOverlay._update_live_color = _update_live_color
@@ -1102,9 +2235,12 @@ def patch_capture():
     cap.grab_desktop = grab_desktop
 
     orig_init = cap.CaptureOverlay.__init__
+    orig_on_cfg_changed = cap.CaptureOverlay._on_cfg_changed
 
     def overlay_init(self, cfg, virtual_geometry):
+        _close_active_color_dialogs()
         orig_init(self, cfg, virtual_geometry)
+        self.dashed = bool(self.cfg.get('annotation_dashed', False))
         self.dpr = LAST_GRAB_DPR
         if self.dpr != 1.0:
             # 标注层改为物理像素尺寸，绘制时缩放 dpr 保持逻辑坐标
@@ -1148,7 +2284,19 @@ def patch_capture():
         orig_mouse_move(self, e)
         self._update_live_color()
 
+    def on_cfg_changed(self, key, value):
+        res = orig_on_cfg_changed(self, key, value)
+        if key == 'annotation_dashed':
+            self.dashed = bool(value)
+            b = getattr(self, 'btn_dashed', None)
+            if b is not None:
+                b.blockSignals(True)
+                b.setChecked(bool(value))
+                b.blockSignals(False)
+        return res
+
     cap.CaptureOverlay.__init__ = overlay_init
+    cap.CaptureOverlay._on_cfg_changed = on_cfg_changed
     cap.CaptureOverlay.closeEvent = close_event
     cap.CaptureOverlay.mouseMoveEvent = mouse_move
     cap.CaptureOverlay.mousePressEvent = mouse_press
@@ -1189,53 +2337,89 @@ def patch_capture():
         p.drawPolygon(QPolygonF([QPointF(b), w1, w2]))
         p.setBrush(old_brush)
 
+    def _paint_vector(self, p, it):
+        """绘制一个矢量标注项（矩形 / 椭圆 / 箭头 / 画笔 / 文字）。"""
+        typ = it.get('type')
+        if typ == 'mosaic':
+            return
+        style = (Qt.DashLine
+                 if bool(it.get('dashed', False)) and typ in ('rect', 'ellipse')
+                 else Qt.SolidLine)
+        p.setPen(QPen(QColor(it.get('color', '#E94242')),
+                      it.get('width', 3), style,
+                      Qt.RoundCap, Qt.RoundJoin))
+        p.setBrush(QBrush(Qt.NoBrush) if not it.get('filled', False)
+                   else QBrush(QColor(it.get('color', '#E94242'))))
+        if typ == 'pen':
+            pts = it.get('points', [])
+            if len(pts) == 1:
+                p.drawPoint(pts[0])
+            elif len(pts) > 1:
+                p.drawPolyline(QPolygonF([QPointF(x) for x in pts]))
+        elif typ == 'rect':
+            a, b = it['a'], it['b']
+            p.drawRect(QRect(a, b).normalized())
+        elif typ == 'ellipse':
+            a, b = it['a'], it['b']
+            p.drawEllipse(QRect(a, b).normalized())
+        elif typ == 'arrow':
+            self._draw_arrow(p, it['a'], it['b'])
+        elif typ == 'text':
+            size = max(8, int(it.get('size', 14)))
+            f = QFont(it.get('font', UI_FONT_FAMILY), size)
+            p.setFont(f)
+            p.setBrush(Qt.NoBrush)
+            fm = QFontMetrics(f)
+            lh = fm.height() + 2
+            ax, ay = it['a'].x() + 2, it['a'].y()
+            lines = str(it['text']).split('\n')
+            # 轻微阴影保证任意底色上文字清晰可读，并随截图一起导出
+            p.setPen(QPen(QColor(0, 0, 0, 90), 1))
+            for i, line in enumerate(lines):
+                p.drawText(QPointF(ax + 1, ay + fm.ascent() + i * lh + 1), line)
+            p.setPen(QPen(QColor(it.get('color', '#E94242')), 1))
+            for i, line in enumerate(lines):
+                p.drawText(QPointF(ax, ay + fm.ascent() + i * lh), line)
+
     def _render_annotations(self):
+        """按添加顺序逐项合成：后用的效果覆盖在前一项合成结果之上。
+
+        马赛克对其下方已合成的底图 + 标注整体做像素化（先框选再马赛克时，
+        框选也会被马赛克化并保留在块状结果中）；之后添加的矢量标注直接画在
+        马赛克之上。先马赛克后框选同理。
+        """
         dpr = getattr(self, 'dpr', 1.0)
         self.annotation.fill(Qt.transparent)
         p = QPainter(self.annotation)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.scale(dpr, dpr)
         for it in self.items:
-            typ = it.get('type')
-            if typ == 'mosaic':
+            if it.get('type') == 'mosaic':
                 self._paint_mosaic(p, it)
-                continue
-            p.setPen(QPen(QColor(it.get('color', '#E94242')),
-                          it.get('width', 3), Qt.SolidLine,
-                          Qt.RoundCap, Qt.RoundJoin))
-            p.setBrush(QBrush(Qt.NoBrush) if not it.get('filled', False)
-                       else QBrush(QColor(it.get('color', '#E94242'))))
-            if typ == 'pen':
-                pts = it.get('points', [])
-                if len(pts) == 1:
-                    p.drawPoint(pts[0])
-                elif len(pts) > 1:
-                    p.drawPolyline(QPolygonF([QPointF(x) for x in pts]))
-            elif typ == 'rect':
-                a, b = it['a'], it['b']
-                p.drawRect(QRect(a, b).normalized())
-            elif typ == 'ellipse':
-                a, b = it['a'], it['b']
-                p.drawEllipse(QRect(a, b).normalized())
-            elif typ == 'arrow':
-                self._draw_arrow(p, it['a'], it['b'])
-            elif typ == 'text':
-                size = max(8, int(it.get('size', 14)))
-                f = QFont(it.get('font', UI_FONT_FAMILY), size)
-                p.setFont(f)
-                p.setBrush(Qt.NoBrush)
-                fm = QFontMetrics(f)
-                lh = fm.height() + 2
-                ax, ay = it['a'].x() + 2, it['a'].y()
-                lines = str(it['text']).split('\n')
-                # 轻微阴影保证任意底色上文字清晰可读，并随截图一起导出
-                p.setPen(QPen(QColor(0, 0, 0, 90), 1))
-                for i, line in enumerate(lines):
-                    p.drawText(QPointF(ax + 1, ay + fm.ascent() + i * lh + 1), line)
-                p.setPen(QPen(QColor(it.get('color', '#E94242')), 1))
-                for i, line in enumerate(lines):
-                    p.drawText(QPointF(ax, ay + fm.ascent() + i * lh), line)
+            else:
+                self._paint_vector(p, it)
         p.end()
+
+    def _mosaic_composite(self):
+        """把底图与当前标注层合成后整体像素化为马赛克（物理像素 1:1）。"""
+        dpr = getattr(self, 'dpr', 1.0)
+        w, h = self.annotation.width(), self.annotation.height()
+        base = self.base.toImage().convertToFormat(QImage.Format_ARGB32)
+        base.setDevicePixelRatio(1.0)
+        if base.size() != self.annotation.size():
+            base = base.scaled(w, h, Qt.IgnoreAspectRatio,
+                               Qt.SmoothTransformation)
+        comp = base.copy()
+        cp = QPainter(comp)
+        cp.drawImage(0, 0, self.annotation)
+        cp.end()
+        block = max(2, int(self.mosaic_block * dpr))
+        small = comp.scaled(max(1, w // block), max(1, h // block),
+                            Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        small.setDevicePixelRatio(1.0)
+        out = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.FastTransformation)
+        out.setDevicePixelRatio(1.0)
+        return out
 
     def _paint_mosaic(self, p, it):
         dpr = getattr(self, 'dpr', 1.0)
@@ -1252,8 +2436,7 @@ def patch_capture():
             mp.drawPolyline(QPolygonF(
                 [QPointF(x.x() * dpr, x.y() * dpr) for x in pts]))
         mp.end()
-        tmp = self.mosaic_src.copy()
-        tmp.setDevicePixelRatio(1.0)
+        tmp = self._mosaic_composite()
         tp = QPainter(tmp)
         tp.setCompositionMode(QPainter.CompositionMode_DestinationIn)
         tp.drawImage(0, 0, mask)
@@ -1331,6 +2514,8 @@ def patch_capture():
         # 结果保持物理像素 1:1，但携带 dpr：Qt 侧的逻辑尺寸恰好等于框选范围，
         # 贴图窗口按逻辑尺寸显示即可做到「同等大小 + 清晰度一致」。
         global LAST_CAPTURE_PIX, LAST_CAPTURE_POS
+        global LAST_CAPTURE_NATIVE, LAST_CAPTURE_HI_SIG
+        global LAST_CAPTURE_HI_IMG, LAST_CAPTURE_HI_KEY
         vg = getattr(self, 'vgeo', None)
         LAST_CAPTURE_POS = ((vg.left() + r.x(), vg.top() + r.y())
                             if vg is not None else (r.x(), r.y()))
@@ -1354,9 +2539,22 @@ def patch_capture():
                         QImage.Format_RGBA8888).copy()
             hi.setDevicePixelRatio(ss)
             LAST_CAPTURE_PIX = (tw, th, ss)
-            return QPixmap.fromImage(hi)
+            # 保留原生 1:1 截图：贴图以 100% 显示时按屏幕物理像素 1:1 直出，
+            # 避免超清母版缩回屏幕分辨率时二次插值导致发虚。
+            native = out.copy()
+            native.setDevicePixelRatio(dpr)
+            LAST_CAPTURE_NATIVE = QPixmap.fromImage(native)
+            LAST_CAPTURE_HI_SIG = (tw, th, ss)
+            LAST_CAPTURE_HI_IMG = hi.copy()
+            pix = QPixmap.fromImage(hi)
+            LAST_CAPTURE_HI_KEY = pix.cacheKey()
+            return pix
         out.setDevicePixelRatio(dpr)
         LAST_CAPTURE_PIX = (ow, oh, dpr)
+        LAST_CAPTURE_NATIVE = None
+        LAST_CAPTURE_HI_SIG = None
+        LAST_CAPTURE_HI_IMG = None
+        LAST_CAPTURE_HI_KEY = None
         return QPixmap.fromImage(out)
 
     def _draw_magnifier(self, p):
@@ -1402,6 +2600,8 @@ def patch_capture():
 
     cap.CaptureOverlay._make_mosaic_source = _make_mosaic_source
     cap.CaptureOverlay._render_annotations = _render_annotations
+    cap.CaptureOverlay._paint_vector = _paint_vector
+    cap.CaptureOverlay._mosaic_composite = _mosaic_composite
     cap.CaptureOverlay._paint_mosaic = _paint_mosaic
     cap.CaptureOverlay._draw_arrow = _draw_arrow
     cap.CaptureOverlay._draw_magnifier = _draw_magnifier
@@ -1413,6 +2613,16 @@ def patch_capture():
 # 问题 1 / 2 / 5：所有窗口的弹性、不可压缩布局
 # ---------------------------------------------------------------------------
 _MAX = 16777215
+# 内容较长、需要完整显示文本的输入框所属标题
+_LONG_TEXT_LABELS = ('保存文件夹', '文件名规则', '文件夹', '路径', '地址', '命名规则', '更新地址')
+# 右侧无其它控件时，备注小字可用最小宽度（让关键内容保持同一行）
+_HINT_MIN_WIDTH = 440
+
+
+def _input_compact_height(w):
+    """按当前字体计算紧凑输入框高度，文字不裁切且随系统缩放等比变化。"""
+    line = w.fontMetrics().height()
+    return max(28, min(36, line + 12))
 
 
 def _true_size_hint_height(w):
@@ -1437,6 +2647,170 @@ def _ensure_height(w, min_h=None, max_h=None):
         w.setMinimumHeight(min_h)
     if max_h is not None and w.maximumHeight() < max_h:
         w.setMaximumHeight(max_h)
+
+
+def _fit_control_width(w, cap=360):
+    """按最长选项 + 少量余量收紧控件宽度，文字水平/垂直居中。"""
+    if w is None:
+        return
+    fm = w.fontMetrics()
+    if isinstance(w, QComboBox):
+        longest = max([fm.horizontalAdvance(w.itemText(i))
+                       for i in range(w.count())] or [0])
+        need = max(110, min(380, longest + 72))
+    elif isinstance(w, QSpinBox):
+        longest = max(fm.horizontalAdvance(str(w.value())),
+                      fm.horizontalAdvance('100 %'))
+        need = max(96, min(140, longest + 52))
+    elif isinstance(w, QLineEdit):
+        longest = max(fm.horizontalAdvance(w.text() or ''),
+                      fm.horizontalAdvance(w.placeholderText() or ''))
+        need = max(110, min(cap, longest + 28))
+    elif isinstance(w, QPushButton):
+        if w.objectName() in ('colorSwatch', 'liveColorPicker',
+                              'solidBtn', 'dashedBtn'):
+            return
+        if (w.parentWidget() is not None
+                and w.parentWidget().objectName() == 'arrangeSplit'):
+            return
+        if 0 < w.maximumWidth() < _MAX and w.maximumWidth() == w.minimumWidth():
+            return
+        need = max(72, min(260, fm.horizontalAdvance(w.text() or '') + 24))
+    else:
+        return
+    w.setMinimumWidth(need)
+    w.setMaximumWidth(need)
+    w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    if isinstance(w, (QLineEdit, QComboBox, QSpinBox)):
+        ch = _input_compact_height(w)
+        w.setMinimumHeight(ch)
+        w.setMaximumHeight(ch)
+    if hasattr(w, 'setAlignment'):
+        w.setAlignment(Qt.AlignCenter)
+
+
+def _tighten_settings_layouts(root):
+    """设置页统一：标题与控件垂直中心对齐、控件紧凑居中、列宽按内容收紧。"""
+    if root is None:
+        return
+    for lay in root.findChildren(QLayout):
+        if isinstance(lay, QFormLayout):
+            # 所有行标题与对应控件保持同一水平中心线；控件本身不拉宽，
+            # 多余空间留在表单右侧，避免标题与输入框之间出现巨大空隙。
+            lay.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            lay.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
+            lay.setHorizontalSpacing(12)
+            lay.setVerticalSpacing(8)
+            name_label = getattr(root, 'lbl_name', None)
+            name_min_w = (max(_HINT_MIN_WIDTH,
+                              name_label.fontMetrics().horizontalAdvance(
+                                  '可用：$yyyy-MM-dd_HH-mm-ss$ / $date$ / $time$ / $timestamp$') + 24)
+                          if name_label is not None else _HINT_MIN_WIDTH)
+            for r in range(lay.rowCount()):
+                li = lay.itemAt(r, QFormLayout.LabelRole)
+                fi = lay.itemAt(r, QFormLayout.FieldRole)
+                lw = li.widget() if li is not None else None
+                fw = fi.widget() if fi is not None else None
+                label_text = lw.text() if isinstance(lw, QLabel) else ''
+                if isinstance(lw, QLabel):
+                    natural = lw.fontMetrics().horizontalAdvance(
+                        lw.text() or '')
+                    lw.setMinimumWidth(natural + 4)
+                    lw.setMaximumWidth(natural + 8)
+                    # QFormLayout 的标签单元格高度只取标签自身高度；把标题高度
+                    # 抬到与同行控件一致，文字再垂直居中，才能真正同一水平中心线
+                    if isinstance(fw, (QLineEdit, QComboBox, QSpinBox)):
+                        lw.setMinimumHeight(_input_compact_height(fw))
+                    elif isinstance(fw, (QCheckBox, QPushButton, QAbstractButton)):
+                        lw.setMinimumHeight(max(22, _true_size_hint_height(fw)))
+                    lw.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    lw.setWordWrap(False)
+                    lw.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                if isinstance(fw, (QLineEdit, QComboBox, QSpinBox,
+                                   QPushButton)):
+                    _fit_control_width(fw)
+                elif isinstance(fw, QLabel):
+                    # 右侧无其它控件时拉长备注小字，让关键内容尽量同一行
+                    is_note = (fw is name_label
+                               or bool(fw.property('hint'))
+                               or bool(label_text))
+                    fw.setMinimumWidth(
+                        name_min_w if fw is name_label
+                        else (_HINT_MIN_WIDTH if is_note else 0))
+                    fw.setMaximumWidth(_MAX)
+                    fw.setWordWrap(True)
+                    fw.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    fw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                    _ensure_height(fw, _true_size_hint_height(fw) + 2, _MAX)
+                # 第十五轮：长文本输入框（文件夹地址 / 命名规则）加长显示
+                if (fw is not None and isinstance(fw, QWidget)
+                        and any(k in label_text for k in _LONG_TEXT_LABELS)):
+                    for le in fw.findChildren(QLineEdit):
+                        if le.objectName() == 'qt_spinbox_lineedit':
+                            continue
+                        le.setMinimumWidth(320)
+                        le.setMaximumWidth(_MAX)
+                        le.setSizePolicy(QSizePolicy.Expanding,
+                                         QSizePolicy.Fixed)
+                        ch = _input_compact_height(le)
+                        le.setMinimumHeight(ch)
+                        le.setMaximumHeight(ch)
+                        hb = le.parentWidget().layout() if le.parentWidget() else None
+                        if isinstance(hb, QHBoxLayout):
+                            for idx in range(hb.count()):
+                                if hb.itemAt(idx).widget() is le:
+                                    hb.setStretch(idx, 1)
+                                    break
+        elif isinstance(lay, QGridLayout):
+            if lay.objectName() in ('r13MergedGrid', 'r13ArrangeGrid'):
+                continue
+            rows, cols = lay.rowCount(), lay.columnCount()
+            if rows < 1 or cols < 2 or cols > 8:
+                continue
+            skip = False
+            col_hints = [[] for _ in range(cols)]
+            for idx in range(lay.count()):
+                it = lay.itemAt(idx)
+                if it is None:
+                    continue
+                try:
+                    _r, c, rs, cs = lay.getItemPosition(idx)
+                except Exception:
+                    skip = True
+                    break
+                if rs != 1 or cs != 1 or c >= cols:
+                    continue
+                w = it.widget()
+                if w is None:
+                    continue
+                if isinstance(w, (QListWidget, QScrollArea)):
+                    skip = True
+                    break
+                if (isinstance(w, QFrame) and not isinstance(w, QLabel)
+                        and w.width() > 200):
+                    skip = True
+                    break
+                if isinstance(w, QLabel) and bool(w.property('hint')):
+                    continue
+                col_hints[c].append(w.sizeHint().width())
+                align = it.alignment()
+                horiz = align & Qt.AlignHorizontal_Mask
+                it.setAlignment((horiz or Qt.AlignLeft) | Qt.AlignVCenter)
+            if skip:
+                continue
+            lay.setHorizontalSpacing(12)
+            for c in range(cols):
+                if col_hints[c]:
+                    need = max(col_hints[c]) + 4
+                    lay.setColumnMinimumWidth(c, need)
+                if not bool(lay.property('r14Tight')):
+                    lay.setColumnStretch(c, 1)
+            # 末尾补一个高拉伸空列吸收多余宽度，保证各列紧凑且标题与控件间距最小
+            if not bool(lay.property('r14Tight')):
+                lay.addItem(QSpacerItem(0, 0, QSizePolicy.Expanding,
+                                        QSizePolicy.Minimum), 0, cols)
+                lay.setColumnStretch(cols, 100)
+                lay.setProperty('r14Tight', True)
 
 
 def _adapt_layout(widget, depth=0):
@@ -1480,13 +2854,27 @@ def _adapt_layout(widget, depth=0):
                 field = lay.itemAt(row, QFormLayout.FieldRole)
                 if field and field.widget():
                     fw = field.widget()
-                    if isinstance(fw, (QLineEdit, QComboBox, QSpinBox)):
+                    if isinstance(fw, QLineEdit):
                         fw.setSizePolicy(QSizePolicy.Expanding,
+                                         QSizePolicy.Fixed)
+                        _ensure_height(fw)
+                    elif isinstance(fw, QComboBox):
+                        fw.setMaxVisibleItems(COMBO_MAX_ROWS)
+                        fw.setMaximumWidth(300)
+                        fw.setSizePolicy(QSizePolicy.Fixed,
+                                         QSizePolicy.Fixed)
+                        _ensure_height(fw)
+                    elif isinstance(fw, QSpinBox):
+                        fw.setMaximumWidth(124)
+                        fw.setSizePolicy(QSizePolicy.Fixed,
                                          QSizePolicy.Fixed)
                         _ensure_height(fw)
                     if isinstance(fw, QLabel) and fw.wordWrap():
                         fw.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         elif isinstance(lay, QGridLayout):
+            if (lay.objectName() in ('r13MergedGrid', 'r13ArrangeGrid')
+                    or bool(lay.property('r14Tight'))):
+                continue
             cols = lay.columnCount()
             for c in range(cols):
                 if lay.columnStretch(c) <= 0:
@@ -1499,6 +2887,8 @@ def _adapt_layout(widget, depth=0):
                               'pickedColorCode', 'pinPixmapLabel'):
             continue
         if isinstance(w, QLabel):
+            if bool(w.property('mergedHint')):
+                continue
             txt = w.text() or ''
             if '鼠标移到双箭头上展开' in txt:
                 w.setText(txt.replace('鼠标移到双箭头上展开',
@@ -1526,12 +2916,18 @@ def _adapt_layout(widget, depth=0):
                     h += 2
                 _ensure_height(w, h, _MAX)
         elif isinstance(w, QListWidget):
-            # 自定义显示顺序列表固定 150px（约 6 行，内部滚动）；
-            # 其余列表允许随面板伸展，永不压缩到内容高度以下
+            # 自定义显示顺序列表固定 150px（约 6 行，内部滚动）
+            parent_obj = w.parentWidget().objectName() if w.parentWidget() else ''
             if w.objectName() == 'lst_hover_order':
                 w.setMinimumHeight(150)
                 w.setMaximumHeight(150)
                 w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            elif parent_obj == 'symbolPanel':
+                # 候选 / 自选列表：允许随面板收缩，底边框始终完整可见
+                if w.minimumHeight() > 120:
+                    w.setMinimumHeight(120)
+                w.setMaximumHeight(_MAX)
+                w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             else:
                 need = max(180, _true_size_hint_height(w))
                 _ensure_height(w, need, _MAX)
@@ -1544,16 +2940,35 @@ def _adapt_layout(widget, depth=0):
             if 0 < maxw < _MAX and maxw == minw and not compact:
                 w.setMinimumWidth(maxw)
                 w.setMaximumWidth(_MAX)
+            if isinstance(w, QComboBox):
+                w.setMaxVisibleItems(COMBO_MAX_ROWS)
             if isinstance(w, (QLineEdit, QComboBox, QSpinBox)):
-                w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                par_lay = w.parentWidget().layout() if w.parentWidget() else None
+                if isinstance(w, QSpinBox):
+                    # 所有数值输入框统一紧凑宽度，不拉成整行
+                    if w.maximumWidth() > 124:
+                        w.setMaximumWidth(124)
+                    w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                elif isinstance(w, QLineEdit) or not isinstance(par_lay, QFormLayout):
+                    w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                else:
+                    # 表单里的下拉框保持自然宽度，不拉成整行
+                    w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                    w.setMaximumWidth(300)
             else:
                 w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            cmh = w.property('compactMinH') if compact else None
-            if isinstance(cmh, (int, float)) and cmh > 0:
-                _ensure_height(w, int(cmh), _MAX)
+            if isinstance(w, (QLineEdit, QComboBox, QSpinBox)):
+                # 第十五轮：输入框高度统一紧凑，和标题中心对齐、行距合适
+                ch = _input_compact_height(w)
+                w.setMinimumHeight(ch)
+                w.setMaximumHeight(ch)
             else:
-                _ensure_height(w, w.sizeHint().height() if compact
-                               else _true_size_hint_height(w), _MAX)
+                cmh = w.property('compactMinH') if compact else None
+                if isinstance(cmh, (int, float)) and cmh > 0:
+                    _ensure_height(w, int(cmh), _MAX)
+                else:
+                    _ensure_height(w, w.sizeHint().height() if compact
+                                   else _true_size_hint_height(w), _MAX)
         elif isinstance(w, QGroupBox):
             w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
 
@@ -1564,6 +2979,13 @@ def _adapt_layout(widget, depth=0):
         inner = sa.widget()
         if inner is not None:
             inner.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+    if widget.objectName() == 'settingsDialog' or getattr(
+            widget, '_r14_settings', False):
+        _tighten_settings_layouts(widget)
+    try:
+        widget.updateGeometry()
+    except Exception:
+        pass
 
 
 class _UiAdaptiveFilter(QObject):
@@ -1588,6 +3010,46 @@ class _UiAdaptiveFilter(QObject):
         return False
 
 
+class _InputPolishFilter(QObject):
+    """全局输入框行为：滚轮不误改数值（转给页面滚动），下拉框默认显示 5 行。"""
+
+    def eventFilter(self, obj, event):
+        t = event.type()
+        if t == QEvent.Wheel:
+            if not isinstance(obj, QWidget):
+                return False
+            tgt = obj if isinstance(obj, (QAbstractSpinBox, QComboBox)) else None
+            if tgt is None:
+                p = obj.parentWidget()
+                win = obj.window()
+                while p is not None and p is not win:
+                    if isinstance(p, (QAbstractSpinBox, QComboBox)):
+                        tgt = p
+                        break
+                    p = p.parentWidget()
+            if tgt is None:
+                return False
+            if isinstance(tgt, QComboBox):
+                view = tgt.view()
+                if view is not None and view.isVisible():
+                    return False
+            # 滚轮不改数值，转交给最近的滚动区域，页面照常上下滚动
+            sa = obj.parentWidget()
+            while sa is not None and not isinstance(sa, QAbstractScrollArea):
+                sa = sa.parentWidget()
+            if sa is not None:
+                try:
+                    QApplication.sendEvent(sa.viewport(), event)
+                except Exception:
+                    pass
+            event.accept()
+            return True
+        if t in (QEvent.Polish, QEvent.Show) and isinstance(obj, QComboBox):
+            if obj.maxVisibleItems() != COMBO_MAX_ROWS:
+                obj.setMaxVisibleItems(COMBO_MAX_ROWS)
+        return False
+
+
 def _inject_extra_settings(dlg):
     """在既有设置页表单中追加：截图清晰度档位、纯文字转图片贴图开关。"""
     for g in dlg.findChildren(QGroupBox):
@@ -1607,16 +3069,698 @@ def _inject_extra_settings(dlg):
                 lambda _i, c=cb, d=dlg: d.cfg.set('capture_quality', c.currentData()))
             lay.addRow('截图清晰度', cb)
             dlg.cb_capture_quality = cb
-        elif g.title() == '贴图窗口' and getattr(dlg, 'cb_text_to_image', None) is None:
-            chk = QCheckBox('复制纯文字时转成白底文字图片贴图（默认关闭）')
-            chk.setObjectName('textToImagePin')
-            chk.setToolTip('开启后 ALT+S 贴图：剪贴板是纯文字时生成白色背景文字图片，'
-                           '并贴在最近一次截图框选区的位置')
-            chk.setChecked(bool(dlg.cfg.get('text_to_image_pin', False)))
-            chk.toggled.connect(
-                lambda v, d=dlg: d.cfg.set('text_to_image_pin', bool(v)))
-            lay.addRow('文字转图片', chk)
-            dlg.cb_text_to_image = chk
+        elif g.title() == '贴图窗口':
+            if getattr(dlg, 'cb_text_to_image', None) is None:
+                chk = QCheckBox('复制纯文字时转成白底文字图片贴图（默认关闭）')
+                chk.setObjectName('textToImagePin')
+                chk.setToolTip('开启后 ALT+S 贴图：剪贴板是纯文字时生成白色背景文字图片，'
+                               '并贴在最近一次截图框选区的位置')
+                chk.setChecked(bool(dlg.cfg.get('text_to_image_pin', False)))
+                chk.toggled.connect(
+                    lambda v, d=dlg: d.cfg.set('text_to_image_pin', bool(v)))
+                lay.addRow('文字转图片', chk)
+                dlg.cb_text_to_image = chk
+            if getattr(dlg, 'cb_pin_glass', None) is None:
+                glass = QCheckBox('开启玻璃虚化边框（默认开启，默认仅上边框）')
+                glass.setObjectName('pinGlassBorder')
+                glass.setToolTip('在贴图图片边缘增加一圈轻微虚化的玻璃边框（默认仅上边框），'
+                                 '让贴图与底层界面明显区分开；可分别选择上/下/左/右')
+                glass.setChecked(bool(dlg.cfg.get('pin_glass_border', True)))
+                lay.addRow('玻璃边框', glass)
+
+                sides_row = QWidget()
+                sides_row.setObjectName('pinGlassSides')
+                hl = QHBoxLayout(sides_row)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(12)
+                cur_sides = _normalized_glass_sides(
+                    dlg.cfg.get('pin_glass_sides', GLASS_SIDES_DEFAULT))
+                boxes = {}
+                for key, text in (('top', '上'), ('bottom', '下'),
+                                  ('left', '左'), ('right', '右')):
+                    sb = QCheckBox(text)
+                    sb.setObjectName('pinGlassSide_' + key)
+                    sb.setChecked(key in cur_sides)
+                    boxes[key] = sb
+                    hl.addWidget(sb)
+                hl.addStretch(1)
+                lay.addRow('虚化边', sides_row)
+
+                def _sync_sides(d=dlg, bs=boxes):
+                    d.cfg.set('pin_glass_sides',
+                              [k for k in GLASS_SIDES if bs[k].isChecked()])
+
+                for sb in boxes.values():
+                    sb.toggled.connect(lambda _v: _sync_sides())
+
+                def _on_glass(v, d=dlg, bs=boxes):
+                    d.cfg.set('pin_glass_border', bool(v))
+                    for sb in bs.values():
+                        sb.setEnabled(bool(v))
+
+                glass.toggled.connect(_on_glass)
+                for sb in boxes.values():
+                    sb.setEnabled(bool(glass.isChecked()))
+                dlg.cb_pin_glass = glass
+                dlg.pin_glass_sides = boxes
+                dlg.pin_glass_sides_row = sides_row
+            if getattr(dlg, 'cb_pin_zoom_anchor', None) is None:
+                cb = QComboBox()
+                cb.setObjectName('cbPinZoomAnchor')
+                cb.addItem('以鼠标所在点为基准（默认）', 'cursor')
+                cb.addItem('以贴图左上角为基准', 'topleft')
+                try:
+                    cur = str(dlg.cfg.get('pin_zoom_anchor', 'cursor') or 'cursor')
+                except Exception:
+                    cur = 'cursor'
+                idx = cb.findData(cur)
+                cb.setCurrentIndex(idx if idx >= 0 else 0)
+                cb.setToolTip('滚轮缩放贴图时：默认保持鼠标所指的内容位置不动；'
+                              '可选择改为以贴图左上角为基准缩放')
+                cb.currentIndexChanged.connect(
+                    lambda _i, c=cb, d=dlg: d.cfg.set(
+                        'pin_zoom_anchor', str(c.currentData() or 'cursor')))
+                lay.addRow('滚轮缩放基准', cb)
+                dlg.cb_pin_zoom_anchor = cb
+
+    _setup_taskbar_controls(dlg)
+    _setup_color_resets(dlg)
+
+
+def _setup_taskbar_controls(dlg):
+    """任务栏设置页：显示位置「恢复默认 / 顶格对齐」与颜色「恢复」按钮。"""
+    def _find_row(lay, widget):
+        for r in range(lay.rowCount()):
+            it = lay.itemAt(r, QFormLayout.FieldRole)
+            if it is not None and it.widget() is widget:
+                return r
+        return -1
+
+    def _drop(w):
+        """从界面立即摘除旧控件，避免 deleteLater 前仍以默认几何遮挡内容。"""
+        if w is not None:
+            w.hide()
+            w.setParent(None)
+            w.deleteLater()
+
+    def _button(text, obj_name, tip, slot, mini=False):
+        btn = QPushButton(text)
+        btn.setObjectName(obj_name)
+        btn.setToolTip(tip)
+        btn.setProperty('compactButton', True)
+        if mini:
+            btn.setProperty('miniReset', True)
+        btn.clicked.connect(slot)
+        return btn
+
+    # 显示位置：SpinBox 后依次为「恢复默认」；左侧再加「顶格对齐」
+    for side, attr, label in (('left', 'sp_left_offset', '左侧距边缘'),
+                              ('right', 'sp_side_offset', '右侧距边缘')):
+        sp = getattr(dlg, attr, None)
+        if sp is None or getattr(dlg, 'btn_%s_reset' % side, None) is not None:
+            continue
+        row = sp.parentWidget()
+        lay = row.layout() if row is not None else None
+        if lay is None:
+            continue
+        lay.setSpacing(6)
+        sp.setMinimumWidth(84)
+        sp.setMaximumWidth(104)
+        sp.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        px_key, _ratio_key, default = TASKBAR_OFFSET_SPECS[side]
+
+        def _reset(_checked=False, d=dlg, key=px_key, val=default, a=attr):
+            sp2 = getattr(d, a, None)
+            if sp2 is not None:
+                sp2.blockSignals(True)
+                sp2.setValue(int(val))
+                sp2.blockSignals(False)
+            d.cfg.set(key, int(val))
+
+        btn = _button('恢复默认', 'btn%sOffsetReset' % side.title(),
+                      '恢复%s为默认 %d px（按屏幕宽度比例保存）' % (label, default),
+                      _reset)
+        idx = lay.indexOf(sp)
+        lay.insertWidget(idx + 1 if idx >= 0 else lay.count(), btn)
+        setattr(dlg, 'btn_%s_reset' % side, btn)
+        if side == 'left':
+            def _flush(_checked=False, d=dlg):
+                try:
+                    b = (getattr(d, 'side_buttons', None) or {}).get('left')
+                    if b is not None and not b.isChecked():
+                        b.click()
+                except Exception:
+                    pass
+                d.cfg.set('taskbar_side', 'left')
+                d.cfg.set('taskbar_offset_x', 0)
+                sp2 = getattr(d, 'sp_left_offset', None)
+                if sp2 is not None:
+                    sp2.blockSignals(True)
+                    sp2.setValue(0)
+                    sp2.blockSignals(False)
+
+            flush = _button('顶格对齐', 'btnLeftFlush',
+                            '将任务栏窗口贴紧屏幕左边缘显示（左侧距边缘 = 0）',
+                            _flush)
+            lay.insertWidget(lay.indexOf(btn) + 1, flush)
+            dlg.btn_left_flush = flush
+
+    # 窗口背景颜色 / 文字颜色：各自独立「恢复」按钮，移除旧合并按钮
+    btn_bg = getattr(dlg, 'btn_bg', None)
+    btn_fg = getattr(dlg, 'btn_fg', None)
+    if (btn_bg is not None and btn_fg is not None
+            and getattr(dlg, 'btn_bg_reset', None) is None):
+        group = btn_bg.parentWidget()
+        form = group.layout() if group is not None else None
+        if isinstance(form, QFormLayout):
+            for r in range(form.rowCount() - 1, -1, -1):
+                it = form.itemAt(r, QFormLayout.FieldRole)
+                w = it.widget() if it is not None else None
+                if isinstance(w, QPushButton) and '恢复透明背景' in w.text():
+                    taken = form.takeRow(r)
+                    for part in (taken.labelItem, taken.fieldItem):
+                        if part is not None:
+                            _drop(part.widget())
+
+            def _reset_bg(_checked=False, d=dlg):
+                d.cfg.set('taskbar_bg', 'transparent')
+                d.btn_bg.setText('透明（Windows 菜单栏颜色）')
+                d.btn_bg.setStyleSheet('')
+
+            def _reset_fg(_checked=False, d=dlg):
+                for key in ('taskbar_fg', 'net_color_up', 'net_color_down'):
+                    d.cfg.set(key, 'auto')
+                d.btn_fg.setText('自动（跟随任务栏明暗）')
+
+            def _wrap(field, extra):
+                r = _find_row(form, field)
+                if r < 0:
+                    return
+                taken = form.takeRow(r)
+                label_w = taken.labelItem.widget() if taken.labelItem is not None else None
+                title = label_w.text() if label_w is not None else ''
+                box = QWidget()
+                hl = QHBoxLayout(box)
+                hl.setContentsMargins(0, 0, 0, 0)
+                hl.setSpacing(8)
+                field.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+                hl.addWidget(field)
+                hl.addWidget(extra)
+                hl.addStretch(1)
+                form.insertRow(r, title, box)
+                _drop(label_w)
+
+            bg_reset = _button('恢复默认', 'btnTaskbarBgReset',
+                               '恢复窗口背景为默认透明（跟随 Windows 菜单栏颜色）',
+                               _reset_bg, mini=True)
+            fg_reset = _button('恢复默认', 'btnTaskbarFgReset',
+                               '恢复文字颜色为默认自动（跟随任务栏明暗）',
+                               _reset_fg, mini=True)
+            _wrap(btn_bg, bg_reset)
+            _wrap(btn_fg, fg_reset)
+            dlg.btn_bg_reset = bg_reset
+            dlg.btn_fg_reset = fg_reset
+
+    # 设置菜单栏背景：原有「恢复 Windows 11 默认」统一为「恢复默认」按钮
+    menubg = getattr(dlg, 'btn_menubg', None)
+    if menubg is not None:
+        box = menubg.parentWidget()
+        lay_mb = box.layout() if box is not None else None
+        if lay_mb is not None:
+            for b in box.findChildren(QPushButton):
+                if b is not menubg and ('恢复' in (b.text() or '') or
+                                        'Windows' in (b.text() or '')):
+                    b.setText('恢复默认')
+                    b.setObjectName('btnMenuBgReset')
+                    b.setToolTip('恢复菜单栏背景为默认 #F0F0F0')
+                    b.setProperty('compactButton', True)
+                    b.setProperty('miniReset', True)
+                    try:
+                        b.style().unpolish(b)
+                        b.style().polish(b)
+                        b.update()
+                    except Exception:
+                        pass
+                    dlg.btn_menubg_reset = b
+                    break
+
+    # 排列方式：拆分原「恢复两侧默认」为 4 个独立「恢复默认」（左右文字颜色 / 不透明度）
+    def _rebuild_arrange(d):
+        for grp in d.findChildren(QGroupBox):
+            if grp.objectName() != 'arrangeGroup' or getattr(grp, '_r11_split', False):
+                continue
+            outer = grp.layout()
+            if not isinstance(outer, QVBoxLayout):
+                continue
+            grid = None
+            for i in range(outer.count()):
+                if isinstance(outer.itemAt(i).layout(), QGridLayout):
+                    grid = outer.itemAt(i).layout()
+                    break
+            if grid is None:
+                continue
+
+            def cell(r, c):
+                it = grid.itemAtPosition(r, c)
+                return it.widget() if it is not None else None
+
+            parts = {
+                'll': cell(0, 0), 'rl': cell(1, 0),
+                'lv': cell(0, 1), 'lh': cell(0, 2),
+                'rv': cell(1, 1), 'rh': cell(1, 2),
+                'lc': cell(0, 3), 'ls': cell(0, 4),
+                'rc': cell(1, 3), 'rs': cell(1, 4),
+            }
+            if not all(parts.values()):
+                continue
+            grp._r11_split = True
+            combined = None
+            for i in range(grid.count()):
+                w = grid.itemAt(i).widget()
+                if isinstance(w, QPushButton) and '恢复两侧默认' in (w.text() or ''):
+                    combined = w
+                    break
+            for i in reversed(range(grid.count())):
+                grid.takeAt(i)
+            outer.removeItem(grid)
+            grid.setParent(None)
+            grid.deleteLater()
+            _drop(combined)
+
+            box = QWidget()
+            box.setObjectName('arrangeSplit')
+            g = QGridLayout(box)
+            g.setObjectName('r13ArrangeGrid')
+            g.setContentsMargins(2, 4, 0, 0)
+            g.setHorizontalSpacing(8)
+            g.setVerticalSpacing(8)
+
+            def _spacer():
+                return QSpacerItem(0, 0, QSizePolicy.Expanding,
+                                   QSizePolicy.Minimum)
+
+            fm = parts['lv'].fontMetrics()
+            # 「文字颜色」比上一行侧名缩进两个汉字宽度，后面的按钮整体前移
+            indent = max(22, fm.horizontalAdvance('中文'))
+            lb_color_w = max(48, fm.horizontalAdvance('文字颜色') + 6)
+            lb_op_w = max(48, fm.horizontalAdvance('不透明度') + 6)
+            # 全部按钮（布局 / 文字颜色 / 恢复默认）统一宽度，保证文字完整可读
+            btn_w = max(114, parts['lc'].fontMetrics().horizontalAdvance(
+                '自动（跟随任务栏）') + 24)
+            for c, w in ((0, indent), (1, lb_color_w), (4, lb_op_w)):
+                g.setColumnMinimumWidth(c, w)
+            for c in range(7):
+                g.setColumnStretch(c, 0)
+            g.setColumnStretch(7, 1)
+
+            for b in (parts['lv'], parts['lh'], parts['rv'], parts['rh'],
+                      parts['lc'], parts['rc']):
+                b.setFixedWidth(btn_w)
+                b.setProperty('compactButton', True)
+
+            sides = (
+                ('Left', parts['ll'], parts['lv'], parts['lh'],
+                 parts['lc'], parts['ls'], 'left_color', 'left_opacity',
+                 '左侧网速', 0),
+                ('Right', parts['rl'], parts['rv'], parts['rh'],
+                 parts['rc'], parts['rs'], 'right_color', 'right_opacity',
+                 '右侧股票期货', 2),
+            )
+            for tag, side_lbl, vbtn, hbtn, color_btn, spin, color_key, \
+                    op_key, side_name, row in sides:
+                # 侧名跨前两列；布局按钮与下方文字颜色按钮同列、同宽
+                side_lbl.setWordWrap(False)
+                g.addWidget(side_lbl, row, 0, 1, 2,
+                            Qt.AlignLeft | Qt.AlignVCenter)
+                g.addWidget(vbtn, row, 2, 1, 1, Qt.AlignVCenter)
+                g.addWidget(hbtn, row, 3, 1, 1, Qt.AlignVCenter)
+                g.addItem(_spacer(), row, 7)
+
+                # 颜色行：缩进两字 -> 文字颜色 -> 颜色按钮 / 恢复默认 -> 不透明度
+                lb_c = QLabel('文字颜色')
+                lb_c.setFixedWidth(lb_color_w)
+                g.addWidget(lb_c, row + 1, 1, 1, 1, Qt.AlignVCenter)
+                g.addWidget(color_btn, row + 1, 2, 1, 1, Qt.AlignVCenter)
+
+                def _rc(_c=False, dd=d, k=color_key):
+                    dd.cfg.set(k, 'auto')
+
+                rc = _button('恢复默认', 'btn%sColorReset' % tag,
+                             '恢复%s文字颜色为默认自动（跟随任务栏明暗）' % side_name,
+                             _rc, mini=True)
+                rc.setFixedWidth(btn_w)
+                g.addWidget(rc, row + 1, 3, 1, 1, Qt.AlignVCenter)
+
+                lb_o = QLabel('不透明度')
+                lb_o.setFixedWidth(lb_op_w)
+                g.addWidget(lb_o, row + 1, 4, 1, 1, Qt.AlignVCenter)
+                spin.setFixedWidth(84)
+                g.addWidget(spin, row + 1, 5, 1, 1, Qt.AlignVCenter)
+
+                def _ro(_c=False, dd=d, k=op_key):
+                    dd.cfg.set(k, 100)
+
+                ro = _button('恢复默认', 'btn%sOpacityReset' % tag,
+                             '恢复%s不透明度为默认 100%%' % side_name,
+                             _ro, mini=True)
+                ro.setFixedWidth(btn_w)
+                g.addWidget(ro, row + 1, 6, 1, 1, Qt.AlignVCenter)
+                g.addItem(_spacer(), row + 1, 7)
+                setattr(d, 'btn_%s_color_reset' % tag.lower(), rc)
+                setattr(d, 'btn_%s_opacity_reset' % tag.lower(), ro)
+
+            outer.insertWidget(1, box)
+
+    _rebuild_arrange(dlg)
+
+    # 按当前屏幕宽度把已保存的比例换算成有效像素展示（不改用户配置）
+    width = _current_screen_width()
+    for side, attr in (('left', 'sp_left_offset'), ('right', 'sp_side_offset')):
+        sp = getattr(dlg, attr, None)
+        if sp is None:
+            continue
+        try:
+            eff = _taskbar_offset_px(dlg.cfg, side, width, persist=False)
+            sp.blockSignals(True)
+            sp.setValue(eff)
+            sp.blockSignals(False)
+        except Exception:
+            pass
+
+
+def _setup_color_resets(dlg):
+    """每个带颜色 / 透明度的选项后各配独立「恢复默认」按钮，拆分原组合按钮。"""
+    import app.config as cfg_mod
+
+    def _reset_btn(name, tip, slot):
+        b = QPushButton('恢复默认')
+        b.setObjectName(name)
+        b.setToolTip(tip)
+        b.setProperty('compactButton', True)
+        b.setProperty('miniReset', True)
+        b.clicked.connect(slot)
+        return b
+
+    def _form_row_wrap(field, btn):
+        if field is None:
+            return False
+        parent = field.parentWidget()
+        form = parent.layout() if parent is not None else None
+        if not isinstance(form, QFormLayout):
+            return False
+        row = -1
+        for r in range(form.rowCount()):
+            it = form.itemAt(r, QFormLayout.FieldRole)
+            if it is not None and it.widget() is field:
+                row = r
+                break
+        if row < 0:
+            return False
+        taken = form.takeRow(row)
+        label_w = (taken.labelItem.widget()
+                   if taken.labelItem is not None else None)
+        title = label_w.text() if label_w is not None else ''
+        box = QWidget()
+        hl = QHBoxLayout(box)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        field.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+        field.setMaximumWidth(260)
+        hl.addWidget(field)
+        hl.addWidget(btn)
+        hl.addStretch(1)
+        form.insertRow(row, title, box)
+        if label_w is not None:
+            label_w.hide()
+            label_w.setParent(None)
+            label_w.deleteLater()
+        return True
+
+    def _set(key, value):
+        return lambda _c=False, d=dlg, k=key, v=value: d.cfg.set(k, v)
+
+    def _layout_containing(root, target, depth=0):
+        """在嵌套布局树里找到直接持有 target 的那个布局。"""
+        if root is None or depth > 10:
+            return None
+        try:
+            if root.indexOf(target) >= 0:
+                return root
+        except Exception:
+            pass
+        for i in range(root.count()):
+            it = root.itemAt(i)
+            sub = it.layout() if it is not None else None
+            if sub is not None:
+                got = _layout_containing(sub, target, depth + 1)
+                if got is not None:
+                    return got
+        return None
+
+    added = {}
+
+    # 截图 → 标注样式 → 默认颜色
+    ann = getattr(dlg, 'btn_ann_color', None)
+    if ann is not None and getattr(dlg, 'btn_ann_color_reset', None) is None:
+        b = _reset_btn('btnAnnColorReset', '恢复截图标注默认颜色为红色 #FF0000',
+                       _set('annotation_color', PRESET_ANNOTATION_COLORS[0]))
+        if _form_row_wrap(ann, b):
+            dlg.btn_ann_color_reset = b
+            added['annotation_color'] = b
+
+    # 网速监控 → 上行 / 下行文字颜色
+    for attr, key, name, tip in (
+            ('btn_netup', 'net_color_up', 'btnNetUpReset',
+             '恢复上行网速文字颜色为默认自动（跟随任务栏）'),
+            ('btn_netdown', 'net_color_down', 'btnNetDownReset',
+             '恢复下行网速文字颜色为默认自动（跟随任务栏）')):
+        w = getattr(dlg, attr, None)
+        if w is not None and getattr(dlg, attr + '_reset', None) is None:
+            b = _reset_btn(name, tip, _set(key, 'auto'))
+            if _form_row_wrap(w, b):
+                setattr(dlg, attr + '_reset', b)
+                added[key] = b
+
+    # 任务栏 → 文字颜色：股票 / 期货各 4 项颜色，每项独立「恢复默认」
+    specs = (
+        ('股票名称：', 'stock_name_color', 'btnStockNameReset',
+         '恢复股票名称颜色为默认自动（跟随任务栏明暗）'),
+        ('股票上涨：', 'stock_up_color', 'btnStockUpReset',
+         '恢复股票上涨颜色为默认 #FF4040'),
+        ('股票下跌：', 'stock_down_color', 'btnStockDownReset',
+         '恢复股票下跌颜色为默认 #00C864'),
+        ('股票平盘：', 'stock_flat_color', 'btnStockFlatReset',
+         '恢复股票平盘颜色为默认（跟随右侧文字颜色）'),
+        ('期货名称：', 'futures_name_color', 'btnFuturesNameReset',
+         '恢复期货名称颜色为默认自动（跟随任务栏明暗）'),
+        ('期货上涨：', 'futures_up_color', 'btnFuturesUpReset',
+         '恢复期货上涨颜色为默认 #FF7A3D'),
+        ('期货下跌：', 'futures_down_color', 'btnFuturesDownReset',
+         '恢复期货下跌颜色为默认 #20C55E'),
+        ('期货平盘：', 'futures_flat_color', 'btnFuturesFlatReset',
+         '恢复期货平盘颜色为默认（跟随右侧文字颜色）'),
+    )
+    color_btns = [b for b in dlg.findChildren(QPushButton)
+                  if '点击自定义颜色' in (b.toolTip() or '')
+                  or '点击可独立改色' in (b.toolTip() or '')]
+    for prefix, key, name, tip in specs:
+        btn = next((b for b in color_btns
+                    if (b.toolTip() or '').startswith(prefix)), None)
+        if btn is None or getattr(dlg, name, None) is not None:
+            continue
+        if key.endswith('_flat_color'):
+            def slot(_c=False, d=dlg, k=key):
+                d.cfg.set(k, str(d.cfg.get('right_color', 'auto')))
+        else:
+            val = cfg_mod.DEFAULTS.get(key, 'auto')
+            slot = _set(key, val)
+        rb = _reset_btn(name, tip, slot)
+        rb.setMaximumWidth(96)
+        root = btn.parentWidget().layout() if btn.parentWidget() else None
+        lay = _layout_containing(root, btn)
+        if lay is not None:
+            if isinstance(lay, QVBoxLayout):
+                lay.setSpacing(max(4, lay.spacing()))
+                lay.addWidget(rb, 0, Qt.AlignHCenter)
+            else:
+                lay.addWidget(rb)
+            setattr(dlg, name, rb)
+            added[key] = rb
+
+    # 原「名称色恢复自动 / 平盘恢复跟随右侧色」组合按钮拆分后移除
+    removed = []
+    for b in list(dlg.findChildren(QPushButton)):
+        t = b.text() or ''
+        if t in ('名称色恢复自动', '平盘恢复跟随右侧色'):
+            lay = b.parentWidget().layout() if b.parentWidget() else None
+            if lay is not None:
+                lay.removeWidget(b)
+            b.hide()
+            b.setParent(None)
+            b.deleteLater()
+            removed.append(t)
+    dlg._color_resets = added
+    dlg._combined_resets_removed = removed
+
+
+class _MergedHintFilter(QObject):
+    """显示条目/字段合并区的小字按窗口宽度换行，高度稳定不累积。
+
+    第十五轮修复：原实现在每次 Resize 时基于当前 minimumHeight 再叠加
+    sizeHint，造成说明标签高度每轮 +2px 无限增长，整块空白被越拉越长。
+    这里先清零高度约束再计算绝对高度，并只在宽度真正变化时刷新，
+    彻底切断「高度变化 → Resize → 再次抬高」的反馈循环。
+    """
+
+    def __init__(self, group, hints):
+        super().__init__(group)
+        self.group = group
+        self.hints = list(hints)
+        self._busy = False
+        self._queued = False
+        self._last_width = -1
+        QTimer.singleShot(0, self._queued_refresh)
+
+    def _queued_refresh(self):
+        self._queued = False
+        self.refresh()
+
+    def refresh(self):
+        if self._busy:
+            return
+        self._busy = True
+        try:
+            # 左右两栏各占一半，扣除组边距、栏间距、分隔线与预留换行空间
+            gw = max(320, self.group.width())
+            section_w = max(150, (gw - 16 - 28 - 1) // 2)
+            max_w = max(120, section_w - 24)
+            self._last_width = gw
+            for lb in self.hints:
+                lb.setMinimumWidth(0)
+                lb.setMaximumWidth(max_w)
+                # 先清零，再按最大宽度计算绝对高度，杜绝逐次累加
+                lb.setMinimumHeight(0)
+                lb.setMaximumHeight(_MAX)
+                hfw = (lb.heightForWidth(max_w)
+                       if hasattr(lb, 'heightForWidth') else 0)
+                base = _true_size_hint_height(lb)
+                need = max(hfw + 2 if hfw > 0 else 0, base)
+                # 说明文字最多 3 行，限制上限避免极端字体 / DPI 下异常拉长
+                need = max(0, min(int(need), 96))
+                if need > 0:
+                    lb.setMinimumHeight(need)
+        finally:
+            self._busy = False
+
+    def eventFilter(self, obj, event):
+        if (obj is self.group and event.type() == QEvent.Resize
+                and not self._queued and self.group.width() != self._last_width):
+            self._queued = True
+            QTimer.singleShot(0, self._queued_refresh)
+        return False
+
+
+def _merge_hover_index_field_groups(page):
+    """把「显示字段」与「显示条目」合并到同一区域：左字段、右条目，间隔适中。"""
+    gi = next((g for g in page.findChildren(QGroupBox)
+               if g.title().startswith('显示条目')), None)
+    gf = next((g for g in page.findChildren(QGroupBox)
+               if g.title().startswith('显示字段')), None)
+    if gi is None or gf is None or getattr(gi, '_r13_merged', False):
+        return
+    gi._r13_merged = True
+
+    def _items(g):
+        lay = g.layout()
+        out = []
+        if lay is None:
+            return out
+        for i in range(lay.count()):
+            it = lay.itemAt(i)
+            if it is not None and it.widget() is not None:
+                out.append(it.widget())
+        return out
+
+    left_items = _items(gi)
+    right_items = _items(gf)
+    # 先摘出所有控件，保留原有信号连接与 self.hover_*_checks 映射
+    for w in left_items + right_items:
+        w.setParent(None)
+    parent_lay = gf.parentWidget().layout() if gf.parentWidget() else None
+    if parent_lay is not None:
+        parent_lay.removeWidget(gf)
+    gf.hide()
+    gf.setParent(None)
+    gi._r13_old_field_group = gf
+
+    old_lay = gi.layout()
+    while old_lay.count():
+        old_lay.takeAt(0)
+    old_lay.setObjectName('r13MergedGrid')
+    gi.setTitle('显示条目 / 显示字段（四大指数默认全选；四列左对齐，不显示网格线）')
+    box = QWidget(gi)
+    h = QHBoxLayout(box)
+    h.setContentsMargins(8, 8, 8, 8)
+    h.setSpacing(28)
+    hints = []
+
+    def _section(items, title, obj_name):
+        col = QVBoxLayout()
+        # 右侧预留 20px 空白，保证小字按窗口宽度换行时不贴边、不溢出
+        col.setContentsMargins(0, 0, 20, 0)
+        col.setSpacing(8)
+        t = QLabel(title)
+        t.setObjectName(obj_name + 'Title')
+        t.setProperty('hint', True)
+        t.setStyleSheet('color:#2563EB;font-size:12px;font-weight:600;')
+        t.setWordWrap(True)
+        col.addWidget(t)
+        for w in items:
+            if isinstance(w, (QCheckBox, QPushButton)):
+                continue
+            w.setProperty('hint', True)
+            w.setProperty('mergedHint', True)
+            w.setStyleSheet('color:#6B7280;font-size:11px;')
+            w.setMinimumWidth(0)
+            w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            w.setWordWrap(True)
+            w.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+            hints.append(w)
+            col.addWidget(w)
+        cb_grid = QGridLayout()
+        cb_grid.setContentsMargins(0, 0, 0, 0)
+        cb_grid.setHorizontalSpacing(28)
+        cb_grid.setVerticalSpacing(10)
+        for i, cb in enumerate(w for w in items if isinstance(w, QCheckBox)):
+            cb_grid.addWidget(cb, i // 2, i % 2)
+        col.addLayout(cb_grid)
+        btn = next((w for w in items if isinstance(w, QPushButton)), None)
+        if btn is not None:
+            btn.setProperty('compactButton', True)
+            btn.setMinimumWidth(180)
+            col.addWidget(btn, 0, Qt.AlignLeft)
+        col.addStretch(1)
+        return col
+
+    # 第十三轮：左边显示字段、右边显示条目
+    h.addLayout(_section(right_items,
+                         '显示字段（名称 / 价格 / 波动数值 / 幅度）',
+                         'hoverField'), 1)
+    sep = QFrame()
+    sep.setFrameShape(QFrame.VLine)
+    sep.setFrameShadow(QFrame.Plain)
+    sep.setFixedWidth(1)
+    sep.setStyleSheet('color:#E6EAF1;background:#E6EAF1;')
+    h.addWidget(sep)
+    h.addLayout(_section(left_items,
+                         '显示条目（四大指数默认全选；不足条数由自选标的补齐）',
+                         'hoverIndex'), 1)
+    cols = max(1, old_lay.columnCount())
+    old_lay.addWidget(box, 0, 0, 1, cols)
+    for c in range(cols):
+        old_lay.setColumnStretch(c, 1 if c == 0 else 0)
+    gi._r13_hint_filter = _MergedHintFilter(gi, hints)
+    gi.installEventFilter(gi._r13_hint_filter)
 
 
 def patch_settings_dialog():
@@ -1661,27 +3805,137 @@ def patch_settings_dialog():
         if hasattr(self, 'ed_ann_colors'):
             self.ed_ann_colors.setText(', '.join(cols))
 
+    def _reset_hover_appearance(self):
+        """恢复悬停浮窗外观默认（尺寸 / 不透明度 / 字号 / 行间隔），不含颜色。"""
+        for k, v in (('hover_width', 250), ('hover_height', 120),
+                     ('hover_opacity', HOVER_OPACITY_DEFAULT),
+                     ('hover_font_size', 8),
+                     ('hover_row_spacing', 0),
+                     ('hover_bg_transparent', HOVER_BG_TRANSPARENT_DEFAULT)):
+            self.cfg.set(k, v)
+
     def hover_page(self):
         page = orig_hover(self)
-        for g in page.findChildren(QGroupBox):
-            if g.title() == '悬停显示行为':
-                row = QHBoxLayout()
-                btn = QPushButton('恢复浮窗默认位置')
-                btn.clicked.connect(lambda: (
+        _merge_hover_index_field_groups(page)
+
+        app_group = next((g for g in page.findChildren(QGroupBox)
+                          if g.title().startswith('浮窗外观')), None)
+        if app_group is not None and not getattr(app_group, '_r11_done', False):
+            grid = app_group.layout()
+            if isinstance(grid, QGridLayout):
+                app_group._r11_done = True
+
+                def _mini(name, tip, slot):
+                    b = QPushButton('恢复默认')
+                    b.setObjectName(name)
+                    b.setToolTip(tip)
+                    b.setProperty('compactButton', True)
+                    b.setProperty('miniReset', True)
+                    b.clicked.connect(slot)
+                    return b
+
+                # 背景颜色 / 文字颜色：各自独立「恢复默认」
+                for r, c, key, name, tip in (
+                        (0, 3, 'hover_bg', 'btnHoverBgReset',
+                         '恢复浮窗背景颜色为默认（跟随右键菜单背景）'),
+                        (1, 3, 'hover_fg', 'btnHoverFgReset',
+                         '恢复浮窗文字颜色为默认（跟随右键菜单文字颜色）')):
+                    it = grid.itemAtPosition(r, c)
+                    btn = it.widget() if it is not None else None
+                    if btn is None:
+                        continue
+                    grid.removeWidget(btn)
+                    box = QWidget()
+                    hl = QHBoxLayout(box)
+                    hl.setContentsMargins(0, 0, 0, 0)
+                    hl.setSpacing(6)
+                    btn.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
+                    hl.addWidget(btn)
+                    rb = _mini(name, tip,
+                               lambda _c=False, d=self, k=key: d.cfg.set(k, 'auto'))
+                    hl.addWidget(rb)
+                    hl.addStretch(1)
+                    grid.addWidget(box, r, c)
+                    setattr(self, name, rb)
+
+                # 原组合「恢复默认外观」拆分为只重置非颜色外观
+                old_btn = next((b for b in page.findChildren(QPushButton)
+                                if (b.text() or '').startswith('恢复默认外观')),
+                               None)
+                if old_btn is not None:
+                    old_lay = (old_btn.parentWidget().layout()
+                               if old_btn.parentWidget() else None)
+                    if old_lay is not None:
+                        new_btn = QPushButton('恢复默认外观（尺寸 / 不透明度 / 字号）')
+                        new_btn.setObjectName('btnHoverAppearanceReset')
+                        new_btn.setToolTip('恢复浮窗宽度 / 高度 / 不透明度 / 字号 / 行间隔为默认值；'
+                                           '背景与文字颜色由各自「恢复默认」按钮单独控制')
+                        new_btn.setProperty('compactButton', True)
+                        new_btn.clicked.connect(
+                            lambda _c=False, d=self: _reset_hover_appearance(d))
+                        old_lay.replaceWidget(old_btn, new_btn)
+                        old_btn.hide()
+                        old_btn.setParent(None)
+                        old_btn.deleteLater()
+                        self.btn_hover_appearance_reset = new_btn
+
+                # 背景单独透明开关：置于按钮行之后、说明文字之前
+                note, note_row = None, grid.rowCount()
+                for r in range(grid.rowCount() - 1, -1, -1):
+                    it = grid.itemAtPosition(r, 0)
+                    w = it.widget() if it is not None else None
+                    if isinstance(w, QLabel) and '浮窗底边' in (w.text() or ''):
+                        note, note_row = w, r
+                        break
+                if note is not None:
+                    grid.removeWidget(note)
+                chk = QCheckBox('背景单独透明（默认关闭）')
+                chk.setMinimumWidth(0)
+                chk.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+                chk.setObjectName('hoverBgTransparent')
+                chk.setChecked(bool(self.cfg.get('hover_bg_transparent',
+                                                 HOVER_BG_TRANSPARENT_DEFAULT)))
+                chk.setToolTip('关闭（默认）：显示与 Windows 菜单栏一致的灰白色背景板，'
+                               '不透明度仅作用于背景板；开启：仅背景透明并给文字加阴影。'
+                               '两种状态下浮窗任意位置均可按住拖动')
+                chk.toggled.connect(
+                    lambda v, d=self: d.cfg.set('hover_bg_transparent', bool(v)))
+                grid.addWidget(chk, note_row, 0, 1, 5)
+                bg_hint = QLabel('关闭时显示与 Windows 菜单栏一致的灰白背景板；'
+                                 '开启后仅背景透明、文字自动加阴影；两种状态均可在浮窗任意位置按住拖动。')
+                bg_hint.setProperty('hint', True)
+                bg_hint.setWordWrap(True)
+                bg_hint.setMinimumWidth(0)
+                bg_hint.setStyleSheet('color:#6B7280;font-size:11px;')
+                grid.addWidget(bg_hint, note_row + 1, 0, 1, 5)
+                if note is not None:
+                    grid.addWidget(note, note_row + 2, 0, 1, 5)
+                self.cb_hover_bg_transparent = chk
+
+                # 「恢复浮窗默认位置」按钮与说明：移入浮窗外观区（透明开关之后）
+                pos_row = QWidget()
+                ph = QHBoxLayout(pos_row)
+                ph.setContentsMargins(0, 0, 0, 0)
+                ph.setSpacing(8)
+                pbtn = QPushButton('恢复浮窗默认位置')
+                pbtn.setObjectName('btnHoverPosReset')
+                pbtn.setProperty('compactButton', True)
+                pbtn.setToolTip('恢复浮窗到任务栏上方的默认位置；'
+                                '位置按屏幕比例保存，跨电脑保持一致')
+                pbtn.clicked.connect(lambda: (
                     self.cfg.set('hover_pos_ratio_x', None),
                     self.cfg.set('hover_pos_ratio_y', None)))
-                row.addWidget(btn)
-                tip = QLabel('浮窗可用鼠标左键拖动到任意位置并自动记忆；位置按屏幕比例保存，跨电脑保持一致。可在左下角右键菜单「显示设置」中恢复默认位置。')
-                tip.setProperty('hint', True)
-                tip.setWordWrap(True)
-                tip.setStyleSheet('color:#6B7280;font-size:11px;')
-                row.addWidget(tip, 1)
-                lay = g.layout()
-                if isinstance(lay, QFormLayout):
-                    lay.addRow(row)
-                else:
-                    lay.addLayout(row)
-                break
+                ph.addWidget(pbtn)
+                ptip = QLabel('浮窗可用鼠标左键在任意位置（含背景空白处）按住拖动，'
+                              '松开自动记忆；位置按屏幕比例保存，跨电脑保持一致。')
+                ptip.setProperty('hint', True)
+                ptip.setWordWrap(True)
+                ptip.setStyleSheet('color:#6B7280;font-size:11px;')
+                ph.addWidget(ptip, 1)
+                grid.addWidget(pos_row,
+                               note_row + 3 if note is not None else note_row + 2,
+                               0, 1, 5)
+                self.btn_hover_pos_reset = pbtn
         return page
 
     def about_page(self):
@@ -1763,35 +4017,60 @@ def patch_settings_dialog():
         desc = QLabel(
             '<b>功能说明</b><br><br>'
             '<b>截图与标注</b>：全屏遮罩与框选、跟随鼠标的高清放大镜；'
-            '支持矩形、椭圆、箭头、画笔、马赛克与文字标注，撤销 / 重做 / 清空；'
+            '支持矩形、椭圆、箭头、画笔、马赛克与文字标注（按使用顺序叠加：后用者覆盖在前者之上；先框选再马赛克时，马赛克作用于底图与框选的合成结果），撤销 / 重做 / 清空；'
             '标注栏提供 5 个快捷颜色（可在「标注样式」中直接输入颜色代码替换）与自定义按钮，'
             '右侧实时取色区域随鼠标移动自动显示光标处颜色，在截图区域任意处点击右键即可固定该处颜色并显示十六进制色值，'
             '左键单击「已固定」即可应用该颜色绘制矩形、椭圆、文字等标注；'
-            '文字工具在截图画布内直接输入并随截图一起复制；支持三档粗细、1-15px 滑杆与实心填充；'
+            '文字工具在截图画布内直接输入并随截图一起复制；支持三档粗细、1-15px 滑杆与实心填充，'
+            '实心按钮旁新增默认不勾选的「虚线」按钮，矩形 / 椭圆圈选可绘制虚线边框；'
+            '所有调色板改为全中文美化界面，打开截图时会自动收起调色板，不再出现无法框选的问题；'
             '点击最右 » 固定展开或收起折叠工具栏，截图后可直接复制、保存或进入贴图。<br><br>'
             '<b>贴图</b>：将剪贴板图片快速贴到桌面，默认出现在截图框选区左上角（即截图原位置）；'
             '截图贴图按框选范围同等大小显示、原始像素 1:1 不插值，清晰度与截图一致；'
+            '默认为贴图增加一圈轻微虚化的玻璃边框（默认仅开启上边框，上 / 下 / 左 / 右可分别勾选或整体关闭），'
+            '让贴图窗口与底层界面一眼区分；'
             '可在「选项设置 → 贴图」开启「文字转图片」自定义功能（默认关闭），'
             '开启后复制纯文字再贴图会生成白底文字图片并贴在截图位置；'
-            '支持置顶、滚轮缩放、实际大小、旋转与透明度调节。<br><br>'
+            '支持置顶、滚轮缩放、实际大小、旋转与透明度调节；'
+            '滚轮缩放采用多帧缓动平滑过渡并锁定母版来源，连续滚轮以当前比例重算锚点，'
+            '位置与尺寸同帧更新，不再出现瞬间变形与跳图。<br><br>'
             '<b>超清截图</b>：Per-Monitor DPI 感知下按物理像素抓屏，'
             '并在「选项设置 → 截图 → 截图清晰度」提供原生 1:1 / 2K 超清 / 4K 超清三档，'
             '2K / 4K 使用 Lanczos 高质量重采样与轻度锐化，消除高分屏缩放模糊；'
-            '各档均保持贴图逻辑尺寸等于框选范围。<br><br>'
+            '各档均保持贴图逻辑尺寸等于框选范围；开启 4K 超清后，贴图按 100% 显示时'
+            '自动使用原生 1:1 像素直出，与底图原界面逐像素一致、不发虚，放大查看时才调用超清母版。<br><br>'
             '<b>左下角网速与行情栏</b>：实时显示上传 / 下载网速、CPU 与内存占用，'
             '以及自选股票、指数、ETF 与国内期货报价（涨红跌绿）；'
             '支持多行情源手动切换、一键连通性检测与故障自动切换，'
             '可自定义刷新间隔、列宽、颜色、透明度与排列方式；右键菜单可快速增删标的与调整显示设置。<br><br>'
             '<b>悬停行情浮窗</b>：鼠标停在左下角显示区域静止或连击即可唤出四大指数与自选标的，'
             '支持列表滚动、自定义显示顺序与字段、深色背景自动反转文字色；'
-            '浮窗可用鼠标左键拖动到任意位置并自动记忆，也可在左下角右键菜单「显示设置」或本页恢复默认位置。<br><br>'
+            '「显示字段」与「显示条目」合并到同一区域（左字段、右条目）左右排布，'
+            '中间小字按窗口宽度换行并预留空间，不发生溢出裁切；'
+            '浮窗可用系统原生拖动流畅移动到任意位置并自动记忆（背景空白处同样可按住拖动），'
+            '也可在浮窗外观区或左下角右键菜单「显示设置」恢复默认位置；'
+            '「背景单独透明」默认关闭，此时显示与 Windows 菜单栏一致的灰白色实底板，'
+            '不透明度仅作用于背景板；开启后仅背景透明、文字自动加阴影，'
+            '两种状态下浮窗任意位置均可按住拖动，背景颜色修改后立即生效；'
+            '关闭「启用」后按快捷键仍可短暂唤出浮窗数秒，随后自动消失。<br><br>'
             '<b>自选管理</b>：在「股票 / 期货」页按名称、代码或拼音 / 首字母实时联想，'
             '支持精确到具体期货合约，增删与上下排序后立即生效、无需重启。<br><br>'
             '<b>跨电脑一致性</b>：高 DPI 感知与统一字体、逻辑像素布局，'
-            '选项设置窗口可自由调节大小，表单标题与输入框随宽度自适应不折叠遮挡；'
-            '各窗口缩放不挤压文字与按钮；任务栏与悬停浮窗位置按屏幕比例定位，'
-            '更换电脑或系统缩放比例后界面与位置保持一致。<br><br>'
+            '选项设置窗口可自由调节大小，所有前置标题与对应勾选框、输入框保持同一水平中心线；'
+            '按钮与输入框按选项最长文本加余量收紧宽度并上下网格线对齐，文字水平垂直居中，不折叠不遮挡；'
+            '各窗口缩放不挤压文字与按钮；任务栏左右距边缘、悬停浮窗位置、悬停浮窗宽高、'
+            '选项设置窗口宽高均按屏幕比例保存与换算，更换电脑、分辨率或系统缩放 / 字体后相对位置与比例保持一致；'
+            '任务栏「显示位置」左右各有「恢复默认」（左 96 / 右 220），左侧另有「顶格对齐」按钮一键贴紧屏幕左边缘；'
+            '所有颜色与不透明度选项均配独立「恢复默认」按钮，排列方式左右两侧的颜色与不透明度各自独立设置与恢复；'
+            '排列方式两行「文字颜色」缩进两字、后续按钮整体前移且所有按钮统一宽度沿网格对齐；'
+            '输入框统一圆角样式，下拉框默认显示 5 项、多余项可上下滑动，鼠标滚轮不再误改数值而只滚动页面；'
+            '输入框高度紧凑合适、与前置标题同一水平中心线对齐且行距舒适，文件夹地址与命名规则等长文本输入框自动加长完整显示，'
+            '命名预览的示例与可用占位符各自保持同一行；'
+            '「显示条目 / 显示字段」合并区说明高度稳定，不再随窗口缩放无限拉长；'
+            '左下角任务栏加入隐藏自愈与屏幕变化自动重贴底，避免偶发消失。<br><br>'
             '<b>快捷操作</b>：默认 ALT+A 截图、ALT+S 贴图、ALT+H 悬停行情、ALT+T 任务栏显隐（均可自定义）；'
+            '贴图滚轮默认以鼠标所在点为基准缩放（可在贴图设置改为以左上角为基准）；'
+            '截图工具栏默认将「椭圆 / 保存 / 取消」收进最右 » 折叠面板（可在截图页自行调整）；'
             '单进程单托盘运行，支持开机自启、配置导入导出与在线检查更新。'
         )
         desc.setTextFormat(Qt.RichText)
@@ -1802,13 +4081,21 @@ def patch_settings_dialog():
         return w
 
     def update_name_preview(self):
-        """命名预览保持完整文字并随宽度换行，绝不省略/裁切。"""
+        """命名预览：示例与可用占位符各自完整同一行，绝不省略/裁切。"""
         if not hasattr(self, 'lbl_name'):
             return
         full = getattr(self, '_namerule_preview_text', '')
-        if full and self.lbl_name.text() != full:
-            self.lbl_name.setText(full)
+        if full:
+            full = full.replace('　可用：', '\n可用：')
+            if self.lbl_name.text() != full:
+                self.lbl_name.setText(full)
         self.lbl_name.setWordWrap(True)
+        self.lbl_name.setMinimumWidth(max(
+            _HINT_MIN_WIDTH,
+            self.lbl_name.fontMetrics().horizontalAdvance(
+                '可用：$yyyy-MM-dd_HH-mm-ss$ / $date$ / $time$ / $timestamp$') + 24))
+        self.lbl_name.setMaximumWidth(_MAX)
+        self.lbl_name.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         _ensure_height(self.lbl_name, _true_size_hint_height(self.lbl_name) + 2, _MAX)
 
     def refresh_namerule_preview(self):
@@ -1819,6 +4106,8 @@ def patch_settings_dialog():
 
     def dialog_init(self, config, stocks, updater, parent=None, hotkeys=None):
         orig_init(self, config, stocks, updater, parent, hotkeys)
+        self.setObjectName('settingsDialog')
+        _apply_theme(self)
         # 可自由调节大小：最小尺寸保留足够显示空间，同时允许拉宽/拉窄
         self.setMinimumSize(700, 520)
         self.setMaximumSize(16777215, 16777215)
@@ -1832,6 +4121,7 @@ def patch_settings_dialog():
         if stock_idx >= 0:
             from app.manager_page import SymbolManagerPage
             page = SymbolManagerPage(self.cfg, self)
+            _apply_theme(page)
             host = QWidget(self)
             hl = QVBoxLayout(host)
             hl.setContentsMargins(0, 0, 0, 0)
@@ -1843,6 +4133,7 @@ def patch_settings_dialog():
             sa.setWidget(page)
             hl.addWidget(sa)
             self._stock_page = page
+            page._r14_settings = True
             old = self.tabs.widget(stock_idx)
             self.tabs.removeTab(stock_idx)
             self.tabs.insertTab(stock_idx, host, '股票 / 期货')
@@ -2072,6 +4363,13 @@ def patch_pinboard():
     dpr 倍、并被再次插值放大而发虚。这里让结果图携带 dpr，并让 PinWindow 用
     deviceIndependentSize（= 物理像素 / dpr）作为窗口逻辑尺寸；scale=1 时
     直接使用原始物理像素图，不做任何缩放，屏幕物理像素与截图物理像素一一对应。
+
+    玻璃虚化边框：在图片边缘外侧增加一圈轻微虚化的玻璃边框（默认开启，上下左右
+    可各自开关），让贴图窗口与底层界面明显区分；图片本体仍与框选范围 1:1。
+
+    超清 4K/2K 贴图清晰度：超清母版物理像素是屏幕显示像素的数倍，100% 显示时
+    改用随截图保存的原生 1:1 像素直出（不重采样），放大时才使用超清母版，
+    避免「4K 母版缩回屏幕分辨率反而发虚」。
     """
     import app.pinboard as pb
 
@@ -2089,35 +4387,188 @@ def patch_pinboard():
                     and pixmap.width() == info[0]
                     and pixmap.height() == info[1]):
                 pixmap.setDevicePixelRatio(info[2])
-        return orig_pin(self, pixmap, pos)
+        # 玻璃虚化边框在窗口左侧/上侧扩展边宽，窗口原点需相应外移，
+        # 保证图片本体仍精确落在截图框选位置。
+        if pos is not None:
+            mt, _mb, ml, _mr = _glass_margins(getattr(self, 'cfg', None))
+            if ml or mt:
+                pos = QPoint(pos.x() - ml, pos.y() - mt)
+        win = orig_pin(self, pixmap, pos)
+        if win is not None:
+            # __init__ 内已经 refresh 过一次；窗口归位后按实际所在屏幕的
+            # 缩放比例再刷新一次，保证多显示器不同 DPI 下也是 1:1 清晰。
+            try:
+                sd_now = _screen_dpr(win)
+                if abs(sd_now - float(getattr(win, '_pin_sd', sd_now))) > 1e-3:
+                    win._refresh()
+            except Exception:
+                pass
+        return win
 
     pb.PinManager.pin = pin
 
+    def _screen_dpr(win):
+        if PIN_SCREEN_DPR_OVERRIDE is not None:
+            return float(PIN_SCREEN_DPR_OVERRIDE)
+        scr = None
+        try:
+            scr = QGuiApplication.screenAt(win.frameGeometry().center())
+        except Exception:
+            scr = None
+        if scr is None:
+            try:
+                scr = QGuiApplication.primaryScreen()
+            except Exception:
+                scr = None
+        try:
+            return float(scr.devicePixelRatio()) if scr is not None else 1.0
+        except Exception:
+            return 1.0
+
     class _HiDpiPixLabel(QLabel):
-        """按物理像素直绘，绕过 QLabel::setPixmap 对高 DPI 图的降采样归一化。
+        """按物理像素 1:1 直绘图像，并在四周按需绘制玻璃虚化边框。
 
         Qt6 的 QLabel::setPixmap 会把 dpr=1.5 的 900x450 图转成 dpr=1.0 的
-        600x300 图， Paint 时再放大到 900x450 物理像素，产生插值模糊。
-        这里保留原始物理像素，用 QPainter::drawPixmap(target, pm, src) 绘制，
-        其中 src 为设备像素矩形，可在同 dpr 屏幕上做到 1:1 无重采样。
+        600x300 图再放大回 900x450，产生插值模糊；这里保留原始物理像素，
+        用 QPainter::drawPixmap(target, pm, src)（src 为设备像素矩形）绘制，
+        可在与图像同 dpr 的屏幕上做到 1:1 无重采样。
         """
 
         def __init__(self, parent=None):
             super().__init__(parent)
             self._pin_pm = QPixmap()
+            self._glass_bg = QPixmap()
+            # (上, 下, 左, 右) 玻璃虚化边宽，逻辑像素
+            self._margins = (0, 0, 0, 0)
+            # 图片本体的逻辑尺寸（不含虚化边）
+            self._img_size = QSize()
 
-        def set_pin_pixmap(self, pm):
+        def set_pin_pixmap(self, pm, margins=None, img_size=None, glass_bg=None):
             self._pin_pm = pm
+            if margins is not None:
+                self._margins = tuple(margins)
+            if img_size is not None:
+                if isinstance(img_size, QSize):
+                    self._img_size = QSize(img_size)
+                else:
+                    try:
+                        iw, ih = img_size
+                    except Exception:
+                        iw, ih = img_size.width(), img_size.height()
+                    self._img_size = QSize(int(iw), int(ih))
+            self._glass_bg = glass_bg if glass_bg is not None else QPixmap()
             self.update()
+
+        def _glass_path(self, W, H):
+            """按启用虚化的边生成外轮廓：仅开启的边所在角才倒圆角。
+
+            例如默认仅开启上边框时，顶部两角圆角、底部两角保持直角，
+            图片本体四周也不会被多余裁切。
+            """
+            mt, mb, ml, mr = self._margins
+            r = min(GLASS_RADIUS, W / 2.0, H / 2.0)
+            tl = r if (mt or ml) else 0.0
+            tr = r if (mt or mr) else 0.0
+            br = r if (mb or mr) else 0.0
+            bl = r if (mb or ml) else 0.0
+            x0, y0, x1, y1 = 0.5, 0.5, W - 0.5, H - 0.5
+            path = QPainterPath()
+            path.moveTo(x0 + tl, y0)
+            path.lineTo(x1 - tr, y0)
+            if tr:
+                path.quadTo(x1, y0, x1, y0 + tr)
+            path.lineTo(x1, y1 - br)
+            if br:
+                path.quadTo(x1, y1, x1 - br, y1)
+            path.lineTo(x0 + bl, y1)
+            if bl:
+                path.quadTo(x0, y1, x0, y1 - bl)
+            path.lineTo(x0, y0 + tl)
+            if tl:
+                path.quadTo(x0, y0, x0 + tl, y0)
+            path.closeSubpath()
+            return path
+
+        def _glass_outline_path(self, W, H):
+            """玻璃外圈高光描边：只画在启用虚化的边上，不覆盖图片本体边缘。"""
+            mt, mb, ml, mr = self._margins
+            r = min(GLASS_RADIUS, W / 2.0, H / 2.0)
+            tl = r if (mt or ml) else 0.0
+            tr = r if (mt or mr) else 0.0
+            br = r if (mb or mr) else 0.0
+            bl = r if (mb or ml) else 0.0
+            x0, y0, x1, y1 = 0.5, 0.5, W - 0.5, H - 0.5
+            path = QPainterPath()
+            if mt:
+                path.moveTo(x0 + tl, y0)
+                path.lineTo(x1 - tr, y0)
+            if tr:
+                path.moveTo(x1 - tr, y0)
+                path.quadTo(x1, y0, x1, y0 + tr)
+            if mr:
+                path.moveTo(x1, y0 + tr)
+                path.lineTo(x1, y1 - br)
+            if br:
+                path.moveTo(x1, y1 - br)
+                path.quadTo(x1, y1, x1 - br, y1)
+            if mb:
+                path.moveTo(x1 - br, y1)
+                path.lineTo(x0 + bl, y1)
+            if bl:
+                path.moveTo(x0 + bl, y1)
+                path.quadTo(x0, y1, x0, y1 - bl)
+            if ml:
+                path.moveTo(x0, y1 - bl)
+                path.lineTo(x0, y0 + tl)
+            if tl:
+                path.moveTo(x0, y0 + tl)
+                path.quadTo(x0, y0, x0 + tl, y0)
+            return path
 
         def paintEvent(self, e):
             pm = self._pin_pm
             if pm.isNull():
                 return
             p = QPainter(self)
-            p.setRenderHint(QPainter.SmoothPixmapTransform, False)
-            p.drawPixmap(QRectF(0, 0, self.width(), self.height()), pm,
+            p.setRenderHint(QPainter.Antialiasing, True)
+            p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            W, H = self.width(), self.height()
+            mt, mb, ml, mr = self._margins
+            has_glass = bool(mt or mb or ml or mr) and not self._glass_bg.isNull()
+            path = self._glass_path(W, H) if has_glass else None
+            if has_glass:
+                p.save()
+                p.setClipPath(path)
+                bg = self._glass_bg
+                p.drawPixmap(QRectF(0, 0, W, H), bg,
+                             QRectF(0, 0, bg.width(), bg.height()))
+                # 淡淡的玻璃高光蒙层
+                p.fillRect(QRectF(0, 0, W, H), QColor(255, 255, 255, 20))
+                p.restore()
+            # 图像本体：物理像素 1:1 直绘，不重采样
+            p.drawPixmap(QRectF(ml, mt, W - ml - mr, H - mt - mb), pm,
                          QRectF(0, 0, pm.width(), pm.height()))
+            if has_glass:
+                # 外圈玻璃高光描边
+                pen = QPen(QColor(255, 255, 255, 125))
+                pen.setWidthF(1.0)
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(self._glass_outline_path(W, H))
+                # 图像与虚化边之间的细分界线，只画在开启的边上
+                inner = QPen(QColor(0, 0, 0, 70))
+                inner.setWidthF(1.0)
+                p.setPen(inner)
+                if mt:
+                    p.drawLine(QPointF(ml, mt - 0.5), QPointF(W - mr, mt - 0.5))
+                if mb:
+                    p.drawLine(QPointF(ml, H - mb + 0.5),
+                               QPointF(W - mr, H - mb + 0.5))
+                if ml:
+                    p.drawLine(QPointF(ml - 0.5, mt), QPointF(ml - 0.5, H - mb))
+                if mr:
+                    p.drawLine(QPointF(W - mr + 0.5, mt),
+                               QPointF(W - mr + 0.5, H - mb))
             p.end()
 
     def _setup_label(self):
@@ -2145,27 +4596,175 @@ def patch_pinboard():
         # 逻辑尺寸 = 设备像素 / dpr，scale=1 时正好等于截图框选范围
         lw = pm.width() / dpr
         lh = pm.height() / dpr
-        w = max(16, int(lw * self.scale))
-        h = max(16, int(lh * self.scale))
-        pw = max(1, round(w * dpr))
-        ph = max(1, round(h * dpr))
-        if pw == pm.width() and ph == pm.height():
-            shown = pm  # 1:1 原像素：无任何重采样，清晰度与截图一致
+        w = max(16, int(round(lw * self.scale)))
+        h = max(16, int(round(lh * self.scale)))
+        sd = _screen_dpr(self)
+        self._pin_sd = sd
+        tw = max(1, round(w * sd))
+        th = max(1, round(h * sd))
+        # 原生截图（无超清放大）用于 100% 及缩小显示；放大时用超清母版
+        native = getattr(self, '_native_pm', None)
+        if native is None:
+            native = _native_for_pixmap(getattr(self, 'src', None))
+        if native is not None and self.angle:
+            native = native.transformed(QTransform().rotate(self.angle),
+                                        Qt.SmoothTransformation)
+        # 平滑缩放全程锁定同一母版来源：动画中和动画结束都不在原生图 / 超清
+        # 母版之间切换，彻底消除跨 100% 或结束瞬间的跳图与清晰度突变。
+        locked = getattr(self, '_zoom_base', None)
+        if locked is not None:
+            base = locked
+        elif native is not None and self.scale <= 1.0 + 1e-6:
+            base = native
         else:
-            shown = pm.scaled(pw, ph, Qt.KeepAspectRatio,
-                              Qt.SmoothTransformation)
-        shown.setDevicePixelRatio(dpr)
+            base = pm
+        # 直接由 scale 计算目标物理像素，避免「先取整逻辑尺寸再乘 dpr」的
+        # 二次取整造成 1px 比例抖动； IgnoreAspectRatio 使图像与标签严格同尺寸。
+        tw = max(1, int(round(lw * self.scale * sd)))
+        th = max(1, int(round(lh * self.scale * sd)))
+        w = max(1, int(round(tw / sd)))
+        h = max(1, int(round(th / sd)))
+        if abs(base.width() - tw) <= 1 and abs(base.height() - th) <= 1:
+            shown = QPixmap(base)  # 1:1 原像素：无任何重采样
+        else:
+            shown = base.scaled(tw, th, Qt.IgnoreAspectRatio,
+                                Qt.SmoothTransformation)
+        mt, mb, ml, mr = _glass_margins(getattr(self, 'cfg', None))
+        LW, LH = ml + w + mr, mt + h + mb
+        glass_bg = QPixmap()
+        if mt or mb or ml or mr:
+            # 贴图边缘的玻璃虚化：缩小再放大得到柔和虚化背景；
+            # 用 1/16 中间图与快速缩小，保证逐帧动画不丢帧。
+            lpw = max(1, round(LW * sd))
+            lph = max(1, round(LH * sd))
+            sw = max(1, lpw // 16)
+            sh = max(1, lph // 16)
+            small = shown.scaled(sw, sh, Qt.IgnoreAspectRatio,
+                                 Qt.FastTransformation)
+            glass_bg = small.scaled(lpw, lph, Qt.IgnoreAspectRatio,
+                                    Qt.SmoothTransformation)
+            glass_bg.setDevicePixelRatio(sd)
+        shown.setDevicePixelRatio(sd)
         label = _setup_label(self)
-        label.set_pin_pixmap(shown)
-        label.setFixedSize(w, h)
+        label.set_pin_pixmap(shown, (mt, mb, ml, mr), (w, h), glass_bg)
+        label.setFixedSize(LW, LH)
         self.adjustSize()
         self.update()
 
     pb.PinWindow._refresh = _refresh
 
+    # ---- 贴图滚轮平滑缩放：默认以鼠标所在点缩放，可选贴图左上角 ----
+    def _zoom_frame(self, scale):
+        """按同一比例一次性完成定位与内容刷新，杜绝「先变形再跳位」的两帧跳动。"""
+        self.scale = scale
+        anchor = getattr(self, '_zoom_anchor', None)
+        if anchor is not None:
+            gp, content, s0 = anchor
+            if s0 > 0:
+                try:
+                    mt, _mb, ml, _mr = _glass_margins(self.cfg)
+                except Exception:
+                    mt = ml = 0
+                f = scale / s0
+                nx = gp.x() - (content.x() * f + ml)
+                ny = gp.y() - (content.y() * f + mt)
+                self.move(int(round(nx)), int(round(ny)))
+        self._refresh()
+
+    def _zoom_tick(self):
+        t0 = getattr(self, '_zoom_t0', 0.0)
+        dur = max(0.01, PIN_ZOOM_ANIM_MS / 1000.0)
+        t = min(1.0, (time.monotonic() - t0) / dur)
+        eased = 1.0 - (1.0 - t) ** 3
+        s = (self._zoom_from
+             + (self._zoom_target - self._zoom_from) * eased)
+        if t >= 1.0:
+            s = self._zoom_target
+            tm = getattr(self, '_zoom_timer', None)
+            if tm is not None:
+                tm.stop()
+        self._zoom_frame(s)
+        if t >= 1.0:
+            # 保持 _zoom_base 不变，动画结束不再切换母版，杜绝末帧跳图
+            self._zoom_anchor = None
+            self._zoom_active = False
+
+    def _zoom_finish(self):
+        """立即完成平滑缩放（测试与极端场景下使用）。"""
+        tm = getattr(self, '_zoom_timer', None)
+        if tm is not None:
+            tm.stop()
+        target = getattr(self, '_zoom_target', None)
+        if target is not None:
+            self._zoom_frame(float(target))
+        self._zoom_anchor = None
+        self._zoom_active = False
+
+    def wheel_event(self, e):
+        delta = e.angleDelta().y()
+        if delta == 0:
+            return
+        try:
+            step = float(self.cfg.get('pin_zoom_step', 0.1))
+        except (TypeError, ValueError):
+            step = 0.1
+        cur = float(getattr(self, '_zoom_target',
+                            getattr(self, 'scale', 1.0) or 1.0))
+        target = max(0.1, min(8.0,
+                              cur * (1.0 + step if delta > 0 else 1.0 - step)))
+        self._zoom_target = target
+        # 连续滚轮时以「当前实际比例」为新动画起点与锚点基准，
+        # 避免用旧起点换算新局部坐标导致窗口瞬间跳动。
+        start_scale = float(getattr(self, 'scale', 1.0) or 1.0)
+        self._zoom_start_scale = start_scale
+        self._zoom_from = start_scale
+        src = getattr(self, 'src', None)
+        native = getattr(self, '_native_pm', None)
+        if native is None:
+            native = _native_for_pixmap(src)
+        if self.angle and native is not None:
+            native = native.transformed(QTransform().rotate(self.angle),
+                                        Qt.SmoothTransformation)
+        if not getattr(self, '_zoom_active', False):
+            # 首次滚轮锁定母版：以「当前比例」而非目标比例选择，保证首帧与
+            # 当前画面一致；后续整段手势（含动画结束）都沿用同一母版。
+            if start_scale > 1.0 + 1e-6:
+                self._zoom_base = src if src is not None else native
+            else:
+                self._zoom_base = native if native is not None else src
+        anchor_tl = str(self.cfg.get('pin_zoom_anchor', 'cursor')) == 'topleft'
+        if anchor_tl:
+            self._zoom_anchor = None
+        else:
+            gp = QCursor.pos()
+            local = self.mapFromGlobal(gp)
+            try:
+                mt, _mb, ml, _mr = _glass_margins(self.cfg)
+            except Exception:
+                mt = ml = 0
+            content = local - QPoint(ml, mt)
+            self._zoom_anchor = (gp, content, start_scale)
+        tm = getattr(self, '_zoom_timer', None)
+        if tm is None:
+            tm = QTimer(self)
+            tm.setInterval(16)
+            tm.timeout.connect(self._zoom_tick)
+            self._zoom_timer = tm
+        self._zoom_t0 = time.monotonic()
+        self._zoom_active = True
+        if not tm.isActive():
+            tm.start()
+        e.accept()
+
+    pb.PinWindow._zoom_frame = _zoom_frame
+    pb.PinWindow._zoom_tick = _zoom_tick
+    pb.PinWindow._zoom_finish = _zoom_finish
+    pb.PinWindow.wheelEvent = wheel_event
+
 
 def apply_all():
     """在导入 app.main 之前调用一次即可生效。"""
+    _patch_color_dialog()
     patch_winapi()
     patch_monitor()
     patch_taskbar_dock()
