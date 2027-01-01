@@ -834,6 +834,11 @@ def patch_main():
                     and not bool(self.data.get('pin_glass_sides_custom', False))):
                 return list(GLASS_SIDES_DEFAULT)
             return sides
+        if key == 'update_url' and LAYOUT_DESIGNER_MODE:
+            # Beta 版更新地址固定指向正式版仓库，永远只下载正式版
+            import app.updater as updater_mod
+            return getattr(updater_mod, 'DEFAULT_UPDATE_URL', None) or (
+                'https://github.com/lovis-374/SnipasteFusion')
         return v
 
     config_mod.Config.get = cfg_get
@@ -929,6 +934,26 @@ def patch_main():
         return orig_pin_clip(self, *args, **kwargs)
 
     main_mod.Controller.pin_clipboard = pin_clipboard
+
+    # 更新始终只认正式版 exe：排除任何 beta / test 资产，避免误下载测试版
+    orig_on_update_result = getattr(main_mod.Controller,
+                                    '_on_update_result', None)
+    if orig_on_update_result is not None:
+        def on_update_result(self, res, *args, **kwargs):
+            if isinstance(res, dict) and isinstance(res.get('assets'), list):
+                formal = []
+                for a in res['assets']:
+                    if not isinstance(a, dict):
+                        continue
+                    name = str(a.get('name', '')).lower()
+                    if not name.endswith('.exe'):
+                        continue
+                    if any(k in name for k in ('beta', 'test', 'layout_test')):
+                        continue
+                    formal.append(a)
+                res['assets'] = formal
+            return orig_on_update_result(self, res, *args, **kwargs)
+        main_mod.Controller._on_update_result = on_update_result
 
     orig_run = main_mod.run
 
@@ -2805,6 +2830,9 @@ def _center_input_text(root):
     for w in root.findChildren(QLineEdit):
         if w.objectName() == 'qt_spinbox_lineedit':
             continue
+        if bool(w.property('r19LeftAlign')):
+            w.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            continue
         par = w.parentWidget()
         if not isinstance(par, (QSpinBox, QComboBox)):
             w.setAlignment(Qt.AlignCenter)
@@ -2862,7 +2890,11 @@ def _align_output_rows(root):
         le.setMaximumWidth(out_w)
         le.setMinimumHeight(ch)
         le.setMaximumHeight(ch)
-        le.setAlignment(Qt.AlignCenter)
+        # 第十九轮：保存文件夹输入框按左侧对齐，文件名规则保持居中
+        left_align = lw.text() == '保存文件夹'
+        le.setProperty('r19LeftAlign', left_align)
+        le.setAlignment(Qt.AlignLeft | Qt.AlignVCenter
+                        if left_align else Qt.AlignCenter)
         le.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         fw.setMinimumHeight(ch)
         fw.setMaximumHeight(ch)
@@ -2901,7 +2933,7 @@ def _tighten_settings_layouts(root):
     # 否则窄窗口下内容最小宽度大于视口，右侧边框线会被窗口裁掉
     sa = next((s for s in root.findChildren(QScrollArea) if s.isVisible()), None)
     avail = (sa.viewport().width() if sa is not None else root.width()) or 900
-    hint_min_w = max(180, min(_HINT_MIN_WIDTH, avail - 200))
+    hint_min_w = max(180, min(_HINT_MIN_WIDTH, avail - 320))
     long_min_w = max(180, min(320, avail - 240))
     if not any(_in_designer_page(g) for g in root.findChildren(QGroupBox)):
         _adapt_arrange_grid(root, avail)
@@ -3151,9 +3183,12 @@ def _adapt_layout(widget, depth=0):
             # 自定义显示顺序列表固定 150px（约 6 行，内部滚动）
             parent_obj = w.parentWidget().objectName() if w.parentWidget() else ''
             if w.objectName() == 'lst_hover_order':
+                # 第十九轮：列表滑动区左栏缩窄，右栏上下排布显示字段 / 条目
+                w.setMinimumWidth(240)
+                w.setMaximumWidth(300)
                 w.setMinimumHeight(150)
                 w.setMaximumHeight(150)
-                w.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             elif parent_obj == 'symbolPanel':
                 # 候选 / 自选列表：允许随面板收缩，底边框始终完整可见
                 if w.minimumHeight() > 120:
@@ -3217,6 +3252,11 @@ def _adapt_layout(widget, depth=0):
     if widget.objectName() == 'settingsDialog' or getattr(
             widget, '_r14_settings', False):
         _tighten_settings_layouts(widget)
+        _sa = next((s for s in widget.findChildren(QScrollArea)
+                    if s.isVisible()), None)
+        _avail = (_sa.viewport().width() if _sa is not None
+                  else widget.width()) or 900
+        _adapt_general_row(widget, _avail)
         _align_output_rows(widget)
         for g in widget.findChildren(QGroupBox):
             f = getattr(g, '_r13_hint_filter', None)
@@ -3954,12 +3994,14 @@ class _MergedHintFilter(QObject):
     彻底切断「高度变化 → Resize → 再次抬高」的反馈循环。
     """
 
-    def __init__(self, group, hints, cb_grids=None, base_col_w=120):
+    def __init__(self, group, hints, cb_grids=None, base_col_w=120,
+                 vertical=True):
         super().__init__(group)
         self.group = group
         self.hints = list(hints)
         self.cb_grids = list(cb_grids or [])
         self._base_col_w = base_col_w
+        self._vertical = vertical
         self._busy = False
         self._queued = False
         self._last_width = -1
@@ -3974,19 +4016,20 @@ class _MergedHintFilter(QObject):
             return
         self._busy = True
         try:
-            # 左右两栏各占一半，扣除组边距、栏间距、分隔线与预留换行空间
             gw = max(320, self.group.width())
-            section_w = max(150, (gw - 16 - 28 - 1) // 2)
-            # 四列按当前可用视口宽度自适应收紧，绝不因窗口变窄而卡在旧宽度
-            sa = None
+            # 向上找到滚动视口，四列按当前可用宽度自适应收紧
             p = self.group.parentWidget()
             while p is not None and not isinstance(p, QScrollArea):
                 p = p.parentWidget()
-            sa = p
-            avail = (sa.viewport().width() if sa is not None else gw) or gw
-            cap = min(self._base_col_w, 168)
-            col_w = max(96, min(cap, (avail - 120) // 4))
-            max_w = min(max(120, section_w - 24), 2 * col_w + 24)
+            avail = (p.viewport().width() if p is not None else gw) or gw
+            cap = min(self._base_col_w, 150)
+            col_w = max(96, min(cap, (avail - 300) // 4))
+            if self._vertical:
+                # 第十九轮：左栏为收窄的股票列表，右栏上下排布字段 / 条目
+                section_w = max(220, gw - 300 - 40)
+            else:
+                section_w = max(150, (gw - 16 - 28 - 1) // 2)
+            max_w = min(max(160, section_w - 16), 2 * col_w + 28)
             for grid in self.cb_grids:
                 for c in range(2):
                     if grid.columnMinimumWidth(c) != col_w:
@@ -4018,12 +4061,18 @@ class _MergedHintFilter(QObject):
 
 
 def _merge_hover_index_field_groups(page):
-    """把「显示字段」与「显示条目」合并到同一区域：左字段、右条目，间隔适中。"""
+    """第十九轮：列表滑动与排序、显示字段、显示条目合并到同一区域。
+
+    左栏：列表滑动与排序（股票列表宽度收窄）；右栏上下排布「显示字段」与
+    「显示条目」，中间以一条横线分隔，整块随视口自适应、完整同屏不遮挡。
+    """
     gi = next((g for g in page.findChildren(QGroupBox)
                if g.title().startswith('显示条目')), None)
     gf = next((g for g in page.findChildren(QGroupBox)
                if g.title().startswith('显示字段')), None)
-    if gi is None or gf is None or getattr(gi, '_r13_merged', False):
+    gl = next((g for g in page.findChildren(QGroupBox)
+               if g.title().startswith('列表滑动与排序')), None)
+    if gi is None or gf is None or gl is None or getattr(gi, '_r13_merged', False):
         return
     gi._r13_merged = True
 
@@ -4038,8 +4087,8 @@ def _merge_hover_index_field_groups(page):
                 out.append(it.widget())
         return out
 
-    left_items = _items(gi)
-    right_items = _items(gf)
+    left_items = _items(gi)    # 显示条目
+    right_items = _items(gf)   # 显示字段
     # 先摘出所有控件，保留原有信号连接与 self.hover_*_checks 映射
     for w in left_items + right_items:
         w.setParent(None)
@@ -4050,54 +4099,60 @@ def _merge_hover_index_field_groups(page):
     gf.setParent(None)
     gi._r13_old_field_group = gf
 
-    old_lay = gi.layout()
-    while old_lay.count():
-        old_lay.takeAt(0)
-    old_lay.setObjectName('r13MergedGrid')
-    gi.setTitle('显示条目 / 显示字段（四大指数默认全选；四列左对齐，不显示网格线）')
-    box = QWidget(gi)
-    h = QHBoxLayout(box)
-    h.setContentsMargins(8, 8, 8, 8)
-    h.setSpacing(28)
-    hints = []
+    # 把原「显示条目 / 显示字段」分组摘出，复用为右栏宿主
+    host_lay = gi.parentWidget().layout() if gi.parentWidget() else None
+    if host_lay is not None:
+        host_lay.removeWidget(gi)
+
+    # 摘出「列表滑动与排序」原有内容，稍后放入左栏
+    list_lay = gl.layout()
+    list_items = []
+    if list_lay is not None:
+        while list_lay.count():
+            it = list_lay.takeAt(0)
+            if it.widget() is not None:
+                list_items.append(it.widget())
+            elif it.layout() is not None:
+                list_items.append(it.layout())
 
     # 第十七轮：删除马赛克标注的冗余文字（标题括号说明、长说明前半句、
     # 指数代码后缀），让左右两块更紧凑并完整同屏显示。
-    for w in left_items + right_items:
+    all_cbs = [w for w in right_items + left_items if isinstance(w, QCheckBox)]
+    for w in right_items + left_items:
         if isinstance(w, QCheckBox):
             txt = w.text() or ''
             m = re.match(r'^(.+?)\s{2,}\[[^\]]+\]\s*$', txt)
             if m:
                 w.setToolTip(txt)
                 w.setText(m.group(1))
-        elif isinstance(w, QLabel) and not bool(w.property('hint')):
-            pass
 
-    # 第十六轮：左右两块共用同一套虚拟网格列宽，使四列复选框一一对齐；
-    # 不绘制任何网格线，仅保留两块中间的竖向分隔线。
-    all_cbs = ([w for w in right_items if isinstance(w, QCheckBox)]
-               + [w for w in left_items if isinstance(w, QCheckBox)])
+    # 两块共用同一套虚拟网格列宽，四列复选框一一对齐、不绘制网格线
     _cb_fm = all_cbs[0].fontMetrics() if all_cbs else QLabel().fontMetrics()
     _col_w = max(
         [_cb_fm.horizontalAdvance(cb.text() or '') + 48 for cb in all_cbs]
         or [120])
-    _col_w = max(120, min(168, _col_w))
+    _col_w = max(120, min(150, _col_w))
+    hints = []
     cb_grids = []
+    btns = [next((w for w in lst if isinstance(w, QPushButton)), None)
+            for lst in (right_items, left_items)]
+    btn_w = max([b.fontMetrics().horizontalAdvance(b.text() or '') + 28
+                 for b in btns if b is not None] or [150])
+    btn_w = max(150, min(190, btn_w))
 
-    def _section(items, title, obj_name):
-        col = QVBoxLayout()
+    def _section(items, title, obj_name, btn):
+        sec = QWidget(gi)
+        sl = QVBoxLayout(sec)
         # 右侧预留 12px 空白，保证小字按窗口宽度换行时不贴边、不溢出
-        col.setContentsMargins(0, 0, 12, 0)
-        col.setSpacing(8)
+        sl.setContentsMargins(0, 0, 12, 0)
+        sl.setSpacing(8)
         t = QLabel(title)
         t.setObjectName(obj_name + 'Title')
         t.setProperty('hint', True)
         t.setProperty('mergedTitle', True)
         t.setStyleSheet('color:#2563EB;font-size:12px;font-weight:600;')
-        # 标题单行显示，避免 wordWrap 标签在窄窗口时把 minimumHeight 抬高后
-        # 宽窗口也回不到单行（小字说明仍按窗口宽度换行）
         t.setWordWrap(False)
-        col.addWidget(t)
+        sl.addWidget(t)
         for w in items:
             if isinstance(w, (QCheckBox, QPushButton)):
                 continue
@@ -4118,7 +4173,7 @@ def _merge_hover_index_field_groups(page):
             w.setWordWrap(True)
             w.setAlignment(Qt.AlignLeft | Qt.AlignTop)
             hints.append(w)
-            col.addWidget(w)
+            sl.addWidget(w)
         cb_grid = QGridLayout()
         cb_grid.setObjectName('mergedCbGrid')
         cb_grid.setContentsMargins(0, 0, 0, 0)
@@ -4136,68 +4191,174 @@ def _merge_hover_index_field_groups(page):
         cb_hl.setSpacing(0)
         cb_hl.addLayout(cb_grid)
         cb_hl.addStretch(1)
-        col.addWidget(cb_wrap)
-        col.addStretch(1)
-        return col
-
-    # 第十三轮：左边显示字段、右边显示条目；两块保持紧凑宽度，右侧留白
-    h.addLayout(_section(right_items, '显示字段', 'hoverField'), 0)
-    sep = QFrame()
-    sep.setFrameShape(QFrame.VLine)
-    sep.setFrameShadow(QFrame.Plain)
-    sep.setFixedWidth(1)
-    sep.setStyleSheet('color:#E6EAF1;background:#E6EAF1;')
-    h.addWidget(sep)
-    h.addLayout(_section(left_items, '显示条目', 'hoverIndex'), 0)
-    h.addStretch(1)
-
-    # 两个「恢复默认」按钮放在同一共享行，保证水平线完全一致、宽度一致，
-    # 且各自与所属区块左侧复选框对齐
-    btn_row = QHBoxLayout()
-    btn_row.setContentsMargins(8, 4, 8, 0)
-    btn_row.setSpacing(28)
-    btns = [next((w for w in lst if isinstance(w, QPushButton)), None)
-            for lst in (right_items, left_items)]
-    btn_w = max([b.fontMetrics().horizontalAdvance(b.text() or '') + 28
-                 for b in btns if b is not None] or [160])
-    btn_w = max(150, btn_w)
-    for b in btns:
-        if b is None:
-            continue
-        b.setProperty('compactButton', True)
-        b.setMinimumWidth(btn_w)
-        b.setMaximumWidth(btn_w)
-        b.setMinimumHeight(28)
-        b.setMaximumHeight(28)
-        b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-    for idx, b in enumerate(btns):
-        if idx == 1:
-            sp = QFrame()
-            sp.setFixedWidth(1)
-            sp.setStyleSheet('background:transparent;')
-            btn_row.addWidget(sp)
-        slot = QWidget()
-        slot.setFixedWidth(2 * _col_w + 36)
-        sl = QHBoxLayout(slot)
-        sl.setContentsMargins(0, 0, 0, 0)
-        sl.setSpacing(0)
-        if b is not None:
-            sl.addWidget(b)
+        sl.addWidget(cb_wrap)
+        if btn is not None:
+            btn.setProperty('compactButton', True)
+            btn.setMinimumWidth(btn_w)
+            btn.setMaximumWidth(btn_w)
+            btn.setMinimumHeight(28)
+            btn.setMaximumHeight(28)
+            btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            bwrap = QWidget()
+            bh = QHBoxLayout(bwrap)
+            bh.setContentsMargins(0, 4, 0, 0)
+            bh.setSpacing(0)
+            bh.addWidget(btn)
+            bh.addStretch(1)
+            sl.addWidget(bwrap)
         sl.addStretch(1)
-        btn_row.addWidget(slot, 0)
-    btn_row.addStretch(1)
-    box_outer = QVBoxLayout()
-    box_outer.setContentsMargins(0, 0, 0, 0)
-    box_outer.setSpacing(4)
-    box_outer.addWidget(box)
-    box_outer.addLayout(btn_row)
+        return sec
 
+    # 右栏：上「显示字段」、下「显示条目」，中间一条横线分隔
+    old_lay = gi.layout()
+    while old_lay.count():
+        old_lay.takeAt(0)
+    old_lay.setObjectName('r13MergedGrid')
+    old_lay.setContentsMargins(0, 0, 0, 0)
+    old_lay.setSpacing(0)
+    gi.setTitle('')
+    gi.setObjectName('r19FieldIndexHost')
+    gi.setStyleSheet(
+        'QGroupBox#r19FieldIndexHost{border:none;margin:0;padding:0;}')
+    gi.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+    inner_v = QVBoxLayout()
+    inner_v.setContentsMargins(0, 0, 0, 0)
+    inner_v.setSpacing(10)
+    inner_v.addWidget(_section(right_items, '显示字段', 'hoverField', btns[0]))
+    hsep = QFrame()
+    hsep.setFrameShape(QFrame.HLine)
+    hsep.setFrameShadow(QFrame.Plain)
+    hsep.setFixedHeight(1)
+    hsep.setStyleSheet('color:#E6EAF1;background:#E6EAF1;')
+    inner_v.addWidget(hsep)
+    inner_v.addWidget(_section(left_items, '显示条目', 'hoverIndex', btns[1]))
     cols = max(1, old_lay.columnCount())
-    old_lay.addLayout(box_outer, 0, 0, 1, cols)
-    for c in range(cols):
-        old_lay.setColumnStretch(c, 1 if c == 0 else 0)
-    gi._r13_hint_filter = _MergedHintFilter(gi, hints, cb_grids, _col_w)
-    gi.installEventFilter(gi._r13_hint_filter)
+    old_lay.addLayout(inner_v, 0, 0, 1, cols)
+
+    # 左栏：保留「列表滑动与排序」原有内容，股票列表框选宽度收窄
+    left_wrap = QWidget(gl)
+    lv = QVBoxLayout(left_wrap)
+    lv.setContentsMargins(0, 0, 0, 0)
+    lv.setSpacing(10)
+    for it in list_items:
+        if isinstance(it, QLayout):
+            lv.addLayout(it)
+        else:
+            # 窄窗口下允许长勾选说明换行，避免撑大整页导致右侧边框裁切
+            if isinstance(it, QCheckBox):
+                txt = it.text() or ''
+                if len(txt) > 24 and '（' in txt and '\n' not in txt:
+                    txt = txt.replace('（', '\n（', 1)
+                    it.setText(txt)
+                it.setMinimumWidth(0)
+            elif isinstance(it, QLabel):
+                it.setMinimumWidth(0)
+                it.setWordWrap(True)
+            lv.addWidget(it)
+    lst = next((w for w in list_items if isinstance(w, QListWidget)), None)
+    if lst is not None:
+        lst.setObjectName('lst_hover_order')
+        lst.setMinimumWidth(240)
+        lst.setMaximumWidth(300)
+        lst.setMinimumHeight(150)
+        lst.setMaximumHeight(150)
+        lst.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    row = QWidget(gl)
+    rh = QHBoxLayout(row)
+    rh.setContentsMargins(0, 0, 0, 0)
+    rh.setSpacing(16)
+    rh.addWidget(left_wrap, 0)
+    vsep = QFrame()
+    vsep.setFrameShape(QFrame.VLine)
+    vsep.setFrameShadow(QFrame.Plain)
+    vsep.setFixedWidth(1)
+    vsep.setStyleSheet('color:#E6EAF1;background:#E6EAF1;')
+    rh.addWidget(vsep)
+    rh.addWidget(gi, 0)
+    rh.addStretch(1)
+    if list_lay is not None:
+        list_lay.setContentsMargins(10, 10, 10, 10)
+        list_lay.setSpacing(8)
+        list_lay.addWidget(row)
+
+    gi._r13_hint_filter = _MergedHintFilter(
+        gl, hints, cb_grids, _col_w, vertical=True)
+    gl.installEventFilter(gi._r13_hint_filter)
+
+
+def _rearrange_general_page(dlg):
+    """第十九轮：常规页「配置迁移」移到「全局热键」右侧同一行。"""
+    for inner in dlg.findChildren(QWidget):
+        v = inner.layout()
+        if not isinstance(v, QVBoxLayout) or v.objectName() == 'r19GeneralDone':
+            continue
+        hk = next((w for w in inner.findChildren(QGroupBox)
+                   if w.objectName() == 'hotkeyGroup'), None)
+        mig = next((w for w in inner.findChildren(QGroupBox)
+                    if w.title().startswith('配置迁移')), None)
+        if (hk is None or mig is None
+                or hk.parentWidget() is not inner
+                or mig.parentWidget() is not inner):
+            continue
+        idx_hk = idx_mig = -1
+        for i in range(v.count()):
+            it = v.itemAt(i)
+            if it.widget() is hk:
+                idx_hk = i
+            elif it.widget() is mig:
+                idx_mig = i
+        if idx_hk < 0 or idx_mig < 0:
+            continue
+        v.removeWidget(hk)
+        v.removeWidget(mig)
+        row = QWidget(inner)
+        row.setObjectName('r19GeneralRow')
+        rh = QHBoxLayout(row)
+        rh.setContentsMargins(0, 0, 0, 0)
+        rh.setSpacing(12)
+        rh.addWidget(hk, 1)
+        rh.addWidget(mig, 1)
+        v.insertWidget(min(idx_hk, idx_mig), row)
+        v.setObjectName('r19GeneralDone')
+        break
+
+
+def _adapt_general_row(root, avail):
+    """窄窗口下收紧常规页「全局热键 + 配置迁移」并排行，避免右侧边框被裁切。"""
+    row = root.findChild(QWidget, 'r19GeneralRow')
+    if row is None or _in_designer_page(row):
+        return
+    rh = row.layout()
+    if not isinstance(rh, QHBoxLayout):
+        return
+    hk = row.findChild(QGroupBox, 'hotkeyGroup')
+    mig = next((g for g in row.findChildren(QGroupBox)
+                if g.title().startswith('配置迁移')), None)
+    if hk is None or mig is None:
+        return
+    tight = avail < 900
+    if not hasattr(hk, '_r19_full_title'):
+        hk._r19_full_title = hk.title()
+        mig._r19_full_title = mig.title()
+    hk.setTitle('全局热键' if tight else hk._r19_full_title)
+    mig.setTitle('配置迁移' if tight else mig._r19_full_title)
+    gl = hk.layout()
+    if isinstance(gl, QGridLayout):
+        if not hasattr(gl, '_r19_orig_col_min'):
+            gl._r19_orig_col_min = [gl.columnMinimumWidth(c)
+                                    for c in range(gl.columnCount())]
+        orig = gl._r19_orig_col_min
+        caps = (76, 108, 60, 0)
+        gl.setHorizontalSpacing(6 if tight else 12)
+        for c, v in enumerate(orig):
+            gl.setColumnMinimumWidth(
+                c, min(v, caps[c]) if tight and c < len(caps) else v)
+    rh.setSpacing(6 if tight else 12)
+    for lb in mig.findChildren(QLabel):
+        if lb.wordWrap():
+            lb.setMinimumWidth(0)
+            lb.setMaximumWidth(max(180, (avail - 460) // 2) if tight else _MAX)
 
 
 def patch_settings_dialog():
@@ -4407,8 +4568,15 @@ def patch_settings_dialog():
         self.ed_update_url = QLineEdit(str(self.cfg.get('update_url', default_url) or ''))
         self.ed_update_url.setMinimumWidth(320)
         self.ed_update_url.setPlaceholderText('https://github.com/owner/repo 或 owner/repo')
+        if LAYOUT_DESIGNER_MODE:
+            self.ed_update_url.setReadOnly(True)
+            self.ed_update_url.setToolTip(
+                'Beta 版更新地址固定指向正式版发布仓库，下载的永远是正式版')
         self.ed_update_url.editingFinished.connect(
-            lambda: self.cfg.set('update_url', self.ed_update_url.text().strip()))
+            lambda: self.cfg.set(
+                'update_url',
+                default_url if LAYOUT_DESIGNER_MODE
+                else self.ed_update_url.text().strip()))
         fm.addRow('更新地址', self.ed_update_url)
         self.cb_auto_update = QCheckBox('自动检查更新（默认关闭；开启后按间隔自动检查）')
         self.cb_auto_update.setChecked(bool(self.cfg.get('auto_update', False)))
@@ -4503,16 +4671,19 @@ def patch_settings_dialog():
             '输入框统一圆角样式，下拉框默认显示 5 项、多余项可上下滑动，鼠标滚轮不再误改数值而只滚动页面；'
             '输入框高度紧凑合适、与前置标题同一水平中心线对齐且行距舒适，文件夹地址与命名规则等长文本输入框自动加长完整显示，'
             '命名预览的示例与可用占位符各自保持同一行；'
-            '「显示条目 / 显示字段」合并区四列按同一虚拟网格线一一对齐、不绘网格线、中间保留单条竖线分隔，说明高度稳定不再随窗口缩放无限拉长；'
+            '「显示条目 / 显示字段」四列按同一虚拟网格线一一对齐、不绘网格线，说明高度稳定不再随窗口缩放无限拉长；'
             '所有输入框文字按实际可见文本区（扣除上下按键与下拉箭头）水平垂直居中；'
-            '截图-输出中保存文件夹与文件名规则输入框同宽同高、沿网格线对齐且与标题中心对齐；'
+            '截图-输出中保存文件夹与文件名规则输入框同宽同高、沿网格线对齐且与标题中心对齐，保存文件夹内文字左侧对齐；'
             '截图行为与贴图窗口顶部各增设总开关（默认开启，关闭立即生效且重启后沿用）；'
             '显示字段 / 显示条目合并区精简冗余文字、两块紧凑同屏且两个恢复默认按钮保持同一水平线；'
             '所有输入框内部文本区校正到真实可见区正中心（上下居中、左右水平居中）；'
             '贴图右键菜单可设置背景色（默认跟随系统菜单色），移除鼠标穿透 / 放大 / 缩小，'
             '新增旋转 180°、水平对称与垂直对称；'
             '设置窗口任意缩放时所有分组边框线完整显示不被裁切；'
-            '左下角任务栏加入隐藏自愈与屏幕变化自动重贴底，避免偶发消失。<br><br>'
+            '左下角任务栏加入隐藏自愈与屏幕变化自动重贴底，避免偶发消失；'
+            '悬停浮窗「列表滑动与排序」收窄股票列表框选，右栏上下排布「显示字段」与「显示条目」并共用虚拟网格列宽、中间横线分隔，全部同屏不遮挡；'
+            '常规页「配置迁移」移到「全局热键」右侧同一行，入口更醒目；'
+            'Beta 版更新地址固定指向正式版仓库，更新下载始终只获取正式版。<br><br>'
             '<b>快捷操作</b>：默认 ALT+A 截图、ALT+S 贴图、ALT+H 悬停行情、ALT+T 任务栏显隐（均可自定义）；'
             '贴图滚轮默认以鼠标所在点为基准缩放（可在贴图设置改为以左上角为基准）；'
             '截图工具栏默认将「椭圆 / 保存 / 取消」收进最右 » 折叠面板（可在截图页自行调整）；'
@@ -4589,6 +4760,7 @@ def patch_settings_dialog():
         if hasattr(self, 'lbl_name'):
             self._namerule_preview_text = self.lbl_name.text()
         _inject_extra_settings(self)
+        _rearrange_general_page(self)
         _adapt_layout(self)
         # QScrollArea.setWidget 会重置子控件最小尺寸，插入后再补一次适配
         if hasattr(self, '_stock_page'):
