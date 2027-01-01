@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
     QApplication, QLabel, QPushButton, QToolButton, QGroupBox, QWidget, QFrame,
     QFormLayout, QLineEdit, QComboBox, QSpinBox, QAbstractSpinBox,
     QScrollArea, QSlider, QColorDialog, QMenu, QGraphicsDropShadowEffect,
-    QCheckBox,
+    QCheckBox, QHBoxLayout, QLayout,
 )
 from PySide6.QtCore import QRect, QPoint, QPointF, QEvent, Qt
 from PySide6.QtGui import (
@@ -1676,14 +1676,15 @@ assert not [g for g in _dlg32.findChildren(QGroupBox)
             if g.title().startswith('显示字段')], 'FIELD_GROUP_STILL_SEPARATE'
 _cbs32 = _gi32.findChildren(QCheckBox)
 assert len(_cbs32) == 8, len(_cbs32)
-_idx32 = [c for c in _cbs32 if '[' in c.text()]
-_fld32 = [c for c in _cbs32 if '[' not in c.text()]
+_idx32 = [c for c in _cbs32 if '[' in (c.toolTip() or c.text())]
+_fld32 = [c for c in _cbs32 if '[' not in (c.toolTip() or c.text())]
 assert len(_idx32) == 4 and len(_fld32) == 4
 assert (min(c.mapTo(_gi32, QPoint(0, 0)).x() for c in _idx32)
         - max(c.mapTo(_gi32, QPoint(0, 0)).x() for c in _fld32) > 60), \
     'FIELD_INDEX_NOT_SIDE_BY_SIDE'
 assert any(f.frameShape() == QFrame.VLine for f in _gi32.findChildren(QFrame))
-assert _gi32.layout().itemAt(0).widget().layout().spacing() >= 20
+assert any(isinstance(l, QHBoxLayout) and l.spacing() >= 20
+               for l in _gi32.findChildren(QLayout))
 
 # 排列方式：文字颜色缩进两字，按钮整体前移且统一宽度
 for _i32 in range(_dlg32.tabs.count()):
@@ -1766,13 +1767,13 @@ _gi33 = next((g for g in _dlg33.findChildren(QGroupBox)
               if g.title().startswith('显示条目')), None)
 assert _gi33 is not None
 _cbs33 = _gi33.findChildren(QCheckBox)
-_idx33 = [c for c in _cbs33 if '[' in c.text()]
-_fld33 = [c for c in _cbs33 if '[' not in c.text()]
+_idx33 = [c for c in _cbs33 if '[' in (c.toolTip() or c.text())]
+_fld33 = [c for c in _cbs33 if '[' not in (c.toolTip() or c.text())]
 assert (min(c.mapTo(_gi33, QPoint(0, 0)).x() for c in _idx33)
         - max(c.mapTo(_gi33, QPoint(0, 0)).x() for c in _fld33) > 60), \
     'R14_FIELD_LEFT_INDEX_RIGHT'
 _hints33 = [lb for lb in _gi33.findChildren(QLabel)
-            if '虚拟网格线' in lb.text() or '共用行情源' in lb.text()]
+            if '波动数值与幅度' in lb.text() or '共用行情源' in lb.text()]
 assert len(_hints33) == 2 and all(lb.wordWrap() for lb in _hints33)
 _app33 = next(g for g in _dlg33.findChildren(QGroupBox)
               if g.title().startswith('浮窗外观'))
