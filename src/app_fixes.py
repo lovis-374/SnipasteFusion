@@ -50,9 +50,6 @@ from PySide6.QtWidgets import (
 
 UI_FONT_FAMILY = 'Microsoft YaHei UI'
 UI_FONT_SIZE = 9  # 12px @ 96dpi
-# 测试版开关：True 时启用设置页可视化布局调节（拖拽 / 对齐虚线 / 逐页确认保存）
-# 正式版保持 False，但仍会自动回放用户保存过的 layout_design.json
-LAYOUT_DESIGNER_MODE = False
 # 当前主控制器（用于设置页开关立即生效，如关闭截图时收起活动遮罩）
 _ACTIVE_CTRL = None
 LAST_GRAB_DPR = 1.0
@@ -527,11 +524,6 @@ def init_app_style(app):
         app._snipaste_text_center_filter = _InputTextCenterFilter(app)
         app.installEventFilter(app._snipaste_text_center_filter)
         app._snipaste_text_center_filter_installed = True
-    try:
-        from app import layout_designer
-        layout_designer.enable(interactive=bool(LAYOUT_DESIGNER_MODE))
-    except Exception:
-        pass
 
 
 # ---------------------------------------------------------------------------
@@ -834,11 +826,6 @@ def patch_main():
                     and not bool(self.data.get('pin_glass_sides_custom', False))):
                 return list(GLASS_SIDES_DEFAULT)
             return sides
-        if key == 'update_url' and LAYOUT_DESIGNER_MODE:
-            # Beta 版更新地址固定指向正式版仓库，永远只下载正式版
-            import app.updater as updater_mod
-            return getattr(updater_mod, 'DEFAULT_UPDATE_URL', None) or (
-                'https://github.com/lovis-374/SnipasteFusion')
         return v
 
     config_mod.Config.get = cfg_get
@@ -935,26 +922,6 @@ def patch_main():
 
     main_mod.Controller.pin_clipboard = pin_clipboard
 
-    # 更新始终只认正式版 exe：排除任何 beta / test 资产，避免误下载测试版
-    orig_on_update_result = getattr(main_mod.Controller,
-                                    '_on_update_result', None)
-    if orig_on_update_result is not None:
-        def on_update_result(self, res, *args, **kwargs):
-            if isinstance(res, dict) and isinstance(res.get('assets'), list):
-                formal = []
-                for a in res['assets']:
-                    if not isinstance(a, dict):
-                        continue
-                    name = str(a.get('name', '')).lower()
-                    if not name.endswith('.exe'):
-                        continue
-                    if any(k in name for k in ('beta', 'test', 'layout_test')):
-                        continue
-                    formal.append(a)
-                res['assets'] = formal
-            return orig_on_update_result(self, res, *args, **kwargs)
-        main_mod.Controller._on_update_result = on_update_result
-
     orig_run = main_mod.run
 
     def run(argv=None):
@@ -964,6 +931,7 @@ def patch_main():
     main_mod.run = run
 
     orig_ctrl_init = main_mod.Controller.__init__
+    orig_open_settings = main_mod.Controller.open_settings
 
     global _ACTIVE_CTRL
 
@@ -990,9 +958,42 @@ def patch_main():
                     getattr(app, sig).connect(_on_screen_change)
                 except Exception:
                     pass
+        # 第二十轮：启动空闲时后台预热设置窗口，托盘左键 / 右键菜单进入
+        # 「选项设置」时只需 show()，不再等待 1~3 秒的控件树构建。
+        # 若预热后配置发生变化则自动丢弃旧窗，下次按需重建，保证数据最新。
+        QTimer.singleShot(1200, lambda c=self: _prewarm_settings(c))
         return ret
 
+    def _prewarm_settings(ctl):
+        if getattr(ctl, 'settings_win', None) is not None:
+            return
+        try:
+            import app.settings_dialog as sd
+            win = sd.SettingsDialog(
+                ctl.cfg, ctl.stocks, ctl.updater, hotkeys=ctl.hotkeys)
+            win.previewRequested.connect(
+                lambda: ctl.dock.preview_hover(6))
+            ctl.settings_win = win
+            ctl._settings_prewarm_snapshot = dict(ctl.cfg.data)
+            ctl._settings_prewarmed = True
+        except Exception:
+            pass
+
+    def open_settings(self, *args, **kwargs):
+        if getattr(self, '_settings_prewarmed', False):
+            self._settings_prewarmed = False
+            if (self.settings_win is not None
+                    and dict(self.cfg.data)
+                    != getattr(self, '_settings_prewarm_snapshot', None)):
+                try:
+                    self.settings_win.close()
+                except Exception:
+                    pass
+                self.settings_win = None
+        return orig_open_settings(self, *args, **kwargs)
+
     main_mod.Controller.__init__ = ctrl_init
+    main_mod.Controller.open_settings = open_settings
 
 
 # ---------------------------------------------------------------------------
@@ -2853,7 +2854,7 @@ def _align_output_rows(root):
     """截图-输出：保存文件夹与文件名规则输入框沿同一网格线对齐、同宽同高。"""
     out = next((g for g in root.findChildren(QGroupBox)
                 if g.title().startswith('输出（')), None)
-    if out is None or _in_designer_page(out):
+    if out is None:
         return
     lay = out.layout()
     if not isinstance(lay, QFormLayout):
@@ -2908,7 +2909,7 @@ def _adapt_arrange_grid(root, avail):
     """窄窗口下收紧「排列方式」网格间距与标签列，保证右边框完整显示。"""
     g = next((l for l in root.findChildren(QGridLayout)
               if l.objectName() == 'r13ArrangeGrid'), None)
-    if g is None or _in_designer_page(g.parentWidget()):
+    if g is None:
         return
     tight = avail < 840
     g.setHorizontalSpacing(4 if tight else 8)
@@ -2918,8 +2919,6 @@ def _adapt_arrange_grid(root, avail):
     g.setColumnMinimumWidth(1, lbl_w)
     g.setColumnMinimumWidth(4, lbl_w)
     for w in root.findChildren(QLabel):
-        if _in_designer_page(w):
-            continue
         if bool(w.property('arrangeColorLabel')) or bool(
                 w.property('arrangeOpacityLabel')):
             w.setFixedWidth(lbl_w)
@@ -2932,14 +2931,13 @@ def _tighten_settings_layouts(root):
     # 备注小字与长文本输入框的最小宽度必须随可见视口收缩，
     # 否则窄窗口下内容最小宽度大于视口，右侧边框线会被窗口裁掉
     sa = next((s for s in root.findChildren(QScrollArea) if s.isVisible()), None)
-    avail = (sa.viewport().width() if sa is not None else root.width()) or 900
+    # 顶层窗口刚 Resize 时内层视口可能尚未同步收缩，取两者较小值避免窄窗口误判
+    avail = min(sa.viewport().width() if sa is not None else root.width(),
+                max(320, root.width() - 24)) or 900
     hint_min_w = max(180, min(_HINT_MIN_WIDTH, avail - 320))
     long_min_w = max(180, min(320, avail - 240))
-    if not any(_in_designer_page(g) for g in root.findChildren(QGroupBox)):
-        _adapt_arrange_grid(root, avail)
+    _adapt_arrange_grid(root, avail)
     for lay in root.findChildren(QLayout):
-        if _in_designer_page(lay.parentWidget()):
-            continue
         if isinstance(lay, QFormLayout):
             # 所有行标题与对应控件保持同一水平中心线；控件本身不拉宽，
             # 多余空间留在表单右侧，避免标题与输入框之间出现巨大空隙。
@@ -2969,7 +2967,13 @@ def _tighten_settings_layouts(root):
                         lw.setMinimumHeight(_input_compact_height(fw))
                     elif isinstance(fw, (QCheckBox, QPushButton, QAbstractButton)):
                         lw.setMinimumHeight(max(22, _true_size_hint_height(fw)))
-                    lw.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    # 多行说明（如悬停浮窗「说明」）：标题与首行小字顶对齐，
+                    # 避免小字垂直居中后首行比标题低半行
+                    multiline_note = (isinstance(fw, QLabel)
+                                      and fw.wordWrap()
+                                      and _true_size_hint_height(fw) > 24)
+                    lw.setAlignment(Qt.AlignLeft | (
+                        Qt.AlignTop if multiline_note else Qt.AlignVCenter))
                     lw.setWordWrap(False)
                     lw.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
                 if isinstance(fw, (QLineEdit, QComboBox, QSpinBox,
@@ -2985,9 +2989,11 @@ def _tighten_settings_layouts(root):
                         else (hint_min_w if is_note else 0))
                     fw.setMaximumWidth(_MAX)
                     fw.setWordWrap(True)
-                    fw.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+                    need_h = _true_size_hint_height(fw) + 2
+                    fw.setAlignment(Qt.AlignLeft | (
+                        Qt.AlignTop if need_h > 24 else Qt.AlignVCenter))
                     fw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-                    _ensure_height(fw, _true_size_hint_height(fw) + 2, _MAX)
+                    _ensure_height(fw, need_h, _MAX)
                 # 第十五轮：长文本输入框（文件夹地址 / 命名规则）加长显示
                 if (fw is not None and isinstance(fw, QWidget)
                         and any(k in label_text for k in _LONG_TEXT_LABELS)):
@@ -3060,16 +3066,6 @@ def _tighten_settings_layouts(root):
                 lay.setProperty('r14Tight', True)
 
 
-def _in_designer_page(widget):
-    """判断控件是否属于已脱离布局的「可视化调节页」，此类页面不再自动重排。"""
-    p = widget.parentWidget() if widget is not None else None
-    while p is not None:
-        if getattr(p, '_designer_detached', False):
-            return True
-        p = p.parentWidget()
-    return False
-
-
 def _adapt_layout(widget, depth=0):
     """统一控件尺寸策略：解除固定宽度、禁止垂直压缩、长说明完整换行显示。
 
@@ -3081,13 +3077,8 @@ def _adapt_layout(widget, depth=0):
     """
     if widget is None or depth > 6:
         return
-    if getattr(widget, '_designer_detached', False) or getattr(
-            widget, '_designer_active', False):
-        return
     # 先处理布局的拉伸策略与表单标签列
     for lay in widget.findChildren(QLayout):
-        if _in_designer_page(lay.parentWidget()):
-            continue
         if isinstance(lay, QFormLayout):
             # 含多行说明的表单：字段名与首行文字顶对齐
             has_multiline = any(
@@ -3145,8 +3136,6 @@ def _adapt_layout(widget, depth=0):
     # 再逐个控件解除固定宽度 / 固定高度与垂直压缩
     name_label = getattr(widget, 'lbl_name', None)
     for w in widget.findChildren(QWidget):
-        if _in_designer_page(w):
-            continue
         if w.objectName() in ('colorSwatch', 'liveColorPicker',
                               'pickedColorCode', 'pinPixmapLabel'):
             continue
@@ -3241,8 +3230,6 @@ def _adapt_layout(widget, depth=0):
 
     for sa in widget.findChildren(QScrollArea):
         inner = sa.widget()
-        if inner is not None and getattr(inner, '_designer_detached', False):
-            continue
         sa.setWidgetResizable(True)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sa.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -3254,10 +3241,13 @@ def _adapt_layout(widget, depth=0):
         _tighten_settings_layouts(widget)
         _sa = next((s for s in widget.findChildren(QScrollArea)
                     if s.isVisible()), None)
-        _avail = (_sa.viewport().width() if _sa is not None
-                  else widget.width()) or 900
+        _avail = min(_sa.viewport().width() if _sa is not None
+                     else widget.width(),
+                     max(320, widget.width() - 24)) or 900
         _adapt_general_row(widget, _avail)
+        _adapt_general_migration(widget)
         _align_output_rows(widget)
+        _align_taskbar_appearance(widget)
         for g in widget.findChildren(QGroupBox):
             f = getattr(g, '_r13_hint_filter', None)
             if f is not None:
@@ -3269,26 +3259,53 @@ def _adapt_layout(widget, depth=0):
         pass
 
 
+_UI_ADAPT_EVENTS = frozenset(
+    [QEvent.Resize, QEvent.Show, QEvent.FontChange]
+    + ([QEvent.ApplicationFontChange]
+       if hasattr(QEvent, 'ApplicationFontChange') else []))
+
+
 class _UiAdaptiveFilter(QObject):
-    """全局窗口缩放适配：覆盖设置、股票管理、悬停浮窗等所有顶层窗口。"""
+    """全局窗口缩放适配：覆盖设置、股票管理、悬停浮窗等所有顶层窗口。
+
+    第二十轮：托盘进入设置要求快速响应。原来每次事件都构造事件集合并同步
+    重排整棵控件树，构造期间会被触发数十次；这里改为常量事件集合 + 同一
+    顶层窗口合并到下一事件循环执行一次，显著降低打开设置窗口的延迟。
+    """
 
     def __init__(self, app):
         super().__init__(app)
         self.app = app
 
     def eventFilter(self, obj, event):
-        events = {QEvent.Resize, QEvent.Show, QEvent.FontChange}
-        if hasattr(QEvent, 'ApplicationFontChange'):
-            events.add(QEvent.ApplicationFontChange)
-        if event.type() in events:
-            if isinstance(obj, QWidget) and obj.isWindow() and not obj.isHidden():
-                if not getattr(obj, '_ui_adapting', False):
-                    obj._ui_adapting = True
-                    try:
-                        _adapt_layout(obj)
-                    finally:
-                        obj._ui_adapting = False
+        if event.type() not in _UI_ADAPT_EVENTS:
+            return False
+        if not isinstance(obj, QWidget) or not obj.isWindow() or obj.isHidden():
+            return False
+        if event.type() == QEvent.Resize:
+            if not getattr(obj, '_ui_adapting', False):
+                obj._ui_adapting = True
+                try:
+                    _adapt_layout(obj)
+                finally:
+                    obj._ui_adapting = False
+            return False
+        if getattr(obj, '_ui_adapting', False) or getattr(
+                obj, '_ui_adapt_queued', False):
+            return False
+        obj._ui_adapt_queued = True
+        QTimer.singleShot(0, lambda w=obj: self._apply(w))
         return False
+
+    def _apply(self, obj):
+        obj._ui_adapt_queued = False
+        if obj.isHidden():
+            return
+        obj._ui_adapting = True
+        try:
+            _adapt_layout(obj)
+        finally:
+            obj._ui_adapting = False
 
 
 class _InputTextCenterFilter(QObject):
@@ -4025,8 +4042,8 @@ class _MergedHintFilter(QObject):
             cap = min(self._base_col_w, 150)
             col_w = max(96, min(cap, (avail - 300) // 4))
             if self._vertical:
-                # 第十九轮：左栏为收窄的股票列表，右栏上下排布字段 / 条目
-                section_w = max(220, gw - 300 - 40)
+                # 第二十轮：左栏上下排布字段 / 条目，右栏为收窄的股票列表
+                section_w = max(220, (gw - 320) // 2)
             else:
                 section_w = max(150, (gw - 16 - 28 - 1) // 2)
             max_w = min(max(160, section_w - 16), 2 * col_w + 28)
@@ -4264,18 +4281,23 @@ def _merge_hover_index_field_groups(page):
         lst.setMaximumHeight(150)
         lst.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
 
+    # 第二十轮：左右两块对调——左「显示字段 / 显示条目」，右「列表滑动与排序」
     row = QWidget(gl)
     rh = QHBoxLayout(row)
     rh.setContentsMargins(0, 0, 0, 0)
-    rh.setSpacing(16)
-    rh.addWidget(left_wrap, 0)
+    rh.setSpacing(24)
+    gi.setMinimumWidth(280)
+    gi.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+    left_wrap.setMinimumWidth(248)
+    left_wrap.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+    rh.addWidget(gi, 0)
     vsep = QFrame()
     vsep.setFrameShape(QFrame.VLine)
     vsep.setFrameShadow(QFrame.Plain)
     vsep.setFixedWidth(1)
     vsep.setStyleSheet('color:#E6EAF1;background:#E6EAF1;')
     rh.addWidget(vsep)
-    rh.addWidget(gi, 0)
+    rh.addWidget(left_wrap, 0)
     rh.addStretch(1)
     if list_lay is not None:
         list_lay.setContentsMargins(10, 10, 10, 10)
@@ -4327,7 +4349,7 @@ def _rearrange_general_page(dlg):
 def _adapt_general_row(root, avail):
     """窄窗口下收紧常规页「全局热键 + 配置迁移」并排行，避免右侧边框被裁切。"""
     row = root.findChild(QWidget, 'r19GeneralRow')
-    if row is None or _in_designer_page(row):
+    if row is None:
         return
     rh = row.layout()
     if not isinstance(rh, QHBoxLayout):
@@ -4356,9 +4378,171 @@ def _adapt_general_row(root, avail):
                 c, min(v, caps[c]) if tight and c < len(caps) else v)
     rh.setSpacing(6 if tight else 12)
     for lb in mig.findChildren(QLabel):
-        if lb.wordWrap():
+        if lb.wordWrap() and not bool(lb.property('r20MigNote')):
             lb.setMinimumWidth(0)
             lb.setMaximumWidth(max(180, (avail - 460) // 2) if tight else _MAX)
+
+
+def _align_taskbar_appearance(root):
+    """第二十轮：任务栏-窗口外观，标题与控件中心对齐，颜色两行同宽同列居中。"""
+    grp = next((g for g in root.findChildren(QGroupBox)
+                if '窗口外观' in g.title()), None)
+    if grp is None:
+        return
+    form = grp.layout()
+    if not isinstance(form, QFormLayout):
+        return
+    color_rows = []
+    for r in range(form.rowCount()):
+        li = form.itemAt(r, QFormLayout.LabelRole)
+        fi = form.itemAt(r, QFormLayout.FieldRole)
+        lw = li.widget() if li is not None else None
+        fw = fi.widget() if fi is not None else None
+        if (isinstance(lw, QLabel) and isinstance(fw, QWidget)
+                and isinstance(fw.layout(), QHBoxLayout)):
+            btns = [fw.layout().itemAt(i).widget()
+                    for i in range(fw.layout().count())]
+            btns = [b for b in btns if isinstance(b, QPushButton)]
+            if len(btns) == 2:
+                color_rows.append((lw.text() or '', lw, fw, btns))
+    target = [(lw, fw, btns) for title, lw, fw, btns in color_rows
+              if title in ('窗口背景颜色', '文字颜色')]
+    if len(target) == 2:
+        fm_main = target[0][2][0].fontMetrics()
+        fm_reset = target[0][2][1].fontMetrics()
+        main_w = max(fm_main.horizontalAdvance(b.text() or '') + 28
+                     for _, _, bs in target for b in bs[:1])
+        main_w = max(190, min(240, main_w))
+        reset_w = max(92, fm_reset.horizontalAdvance('恢复默认') + 28)
+        row_h = 30
+        for _lw, fw, btns in target:
+            hl = fw.layout()
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(8)
+            for b, w in zip(btns, (main_w, reset_w)):
+                b.setProperty('compactButton', True)
+                b.setMinimumWidth(w)
+                b.setMaximumWidth(w)
+                b.setMinimumHeight(row_h)
+                b.setMaximumHeight(row_h)
+                b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                if 'text-align:center' not in (b.styleSheet() or ''):
+                    b.setStyleSheet((b.styleSheet() or '') +
+                                    'text-align:center;')
+            fw.setMinimumHeight(row_h)
+            fw.setMaximumHeight(row_h)
+            fw.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    # 表单所有行：标题高度抬到与同行控件一致并垂直居中，中心线完全水平
+    for r in range(form.rowCount()):
+        li = form.itemAt(r, QFormLayout.LabelRole)
+        fi = form.itemAt(r, QFormLayout.FieldRole)
+        lw = li.widget() if li is not None else None
+        fw = fi.widget() if fi is not None else None
+        if isinstance(lw, QLabel) and fw is not None:
+            h = max(fw.minimumHeight(), fw.sizeHint().height(),
+                    _true_size_hint_height(fw))
+            lw.setMinimumHeight(h)
+            lw.setMaximumHeight(h)
+            lw.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            lw.setWordWrap(False)
+            lw.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+
+def _adapt_general_migration(root):
+    """第二十轮：常规页「打开配置文件目录」移入配置迁移按钮下方，三按钮同宽对齐。"""
+    open_dir = next((b for b in root.findChildren(QPushButton)
+                     if '打开配置文件目录' in (b.text() or '')), None)
+    mig = next((g for g in root.findChildren(QGroupBox)
+                if g.title().startswith('配置迁移')), None)
+    if open_dir is None or mig is None:
+        return
+    mig_lay = mig.layout()
+    if not isinstance(mig_lay, QVBoxLayout):
+        return
+    note = next((lb for lb in mig.findChildren(QLabel)
+                 if '导出内容含全部' in (lb.text() or '')), None)
+    # 找到原有的两个配置迁移按钮所在行容器
+    btn_box = None
+    for i in range(mig_lay.count()):
+        it = mig_lay.itemAt(i)
+        lay = it.layout() if it is not None else None
+        if isinstance(lay, QHBoxLayout):
+            bs = [lay.itemAt(j).widget() for j in range(lay.count())]
+            bs = [b for b in bs if isinstance(b, QPushButton)]
+            if len(bs) >= 2:
+                btn_box = it
+                break
+    if btn_box is None and not bool(getattr(mig, '_r20_mig_done', False)):
+        return
+    # 若尚未迁移，把按钮行容器转为 2 列网格，第三按钮放在左下
+    if not bool(getattr(mig, '_r20_mig_done', False)):
+        if btn_box is None:
+            return
+        old_lay = btn_box.layout()
+        btns = [old_lay.itemAt(j).widget() for j in range(old_lay.count())]
+        btns = [b for b in btns if isinstance(b, QPushButton)]
+        while old_lay.count():
+            old_lay.takeAt(0)
+        mig_lay.removeItem(btn_box)
+        grid = QGridLayout()
+        grid.setObjectName('r20MigButtonGrid')
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(10)
+        for c, b in enumerate(btns[:2]):
+            grid.addWidget(b, 0, c, Qt.AlignLeft | Qt.AlignVCenter)
+        grid.addWidget(open_dir, 1, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        mig_lay.insertLayout(0, grid)
+        mig_lay.setSpacing(12)
+        for r in range(grid.rowCount()):
+            grid.setRowStretch(r, 0)
+        # 多余垂直空间由末尾弹性项吸收，避免网格行距被整体拉伸
+        mig_lay.addStretch(1)
+        mig._r20_mig_btn_grid = grid
+        mig._r20_mig_done = True
+
+    grid = getattr(mig, '_r20_mig_btn_grid', None)
+    if grid is None:
+        return
+    # 统一适配可能被全局网格收紧覆盖的间距，保证备注宽度始终精确匹配
+    grid.setHorizontalSpacing(8)
+    grid.setVerticalSpacing(10)
+    # 三个按钮同宽、同高、文字水平垂直居中，左右列沿网格线对齐
+    fm = grid.itemAtPosition(0, 0).widget().fontMetrics()
+    bw = max(fm.horizontalAdvance(b.text() or '') + 28
+             for b in (grid.itemAtPosition(r, c).widget()
+                       for r, c in ((0, 0), (0, 1), (1, 0)))
+             if b is not None)
+    bw = max(119, min(180, bw))
+    bh = 34
+    for r, c in ((0, 0), (0, 1), (1, 0)):
+        w = grid.itemAtPosition(r, c).widget()
+        if w is None:
+            continue
+        w.setProperty('compactButton', True)
+        w.setMinimumWidth(bw)
+        w.setMaximumWidth(bw)
+        w.setMinimumHeight(bh)
+        w.setMaximumHeight(bh)
+        w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        if 'text-align:center' not in (w.styleSheet() or ''):
+            w.setStyleSheet((w.styleSheet() or '') + 'text-align:center;')
+    for c in (0, 1):
+        grid.setColumnMinimumWidth(c, bw)
+        grid.setColumnStretch(c, 0)
+    grid.setColumnStretch(2, 1)
+    # 备注宽度 = 上面两个按钮宽度 + 中间间隔，且与按钮保持合适间距
+    if note is not None:
+        note.setProperty('r20MigNote', True)
+        note.setMinimumWidth(2 * bw + grid.horizontalSpacing())
+        note.setMaximumWidth(2 * bw + grid.horizontalSpacing())
+        note.setWordWrap(True)
+        note.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        note.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Minimum)
+        note.setMinimumHeight(0)
+        note.setMaximumHeight(_MAX)
+        need = note.heightForWidth(2 * bw + grid.horizontalSpacing())
+        _ensure_height(note, max(need + 2, _true_size_hint_height(note)), _MAX)
 
 
 def patch_settings_dialog():
@@ -4568,15 +4752,9 @@ def patch_settings_dialog():
         self.ed_update_url = QLineEdit(str(self.cfg.get('update_url', default_url) or ''))
         self.ed_update_url.setMinimumWidth(320)
         self.ed_update_url.setPlaceholderText('https://github.com/owner/repo 或 owner/repo')
-        if LAYOUT_DESIGNER_MODE:
-            self.ed_update_url.setReadOnly(True)
-            self.ed_update_url.setToolTip(
-                'Beta 版更新地址固定指向正式版发布仓库，下载的永远是正式版')
         self.ed_update_url.editingFinished.connect(
             lambda: self.cfg.set(
-                'update_url',
-                default_url if LAYOUT_DESIGNER_MODE
-                else self.ed_update_url.text().strip()))
+                'update_url', self.ed_update_url.text().strip()))
         fm.addRow('更新地址', self.ed_update_url)
         self.cb_auto_update = QCheckBox('自动检查更新（默认关闭；开启后按间隔自动检查）')
         self.cb_auto_update.setChecked(bool(self.cfg.get('auto_update', False)))
@@ -4681,9 +4859,11 @@ def patch_settings_dialog():
             '新增旋转 180°、水平对称与垂直对称；'
             '设置窗口任意缩放时所有分组边框线完整显示不被裁切；'
             '左下角任务栏加入隐藏自愈与屏幕变化自动重贴底，避免偶发消失；'
-            '悬停浮窗「列表滑动与排序」收窄股票列表框选，右栏上下排布「显示字段」与「显示条目」并共用虚拟网格列宽、中间横线分隔，全部同屏不遮挡；'
-            '常规页「配置迁移」移到「全局热键」右侧同一行，入口更醒目；'
-            'Beta 版更新地址固定指向正式版仓库，更新下载始终只获取正式版。<br><br>'
+            '悬停浮窗「列表滑动与排序」收窄股票列表框选，左栏上下排布「显示字段」与「显示条目」并共用虚拟网格列宽、中间横线分隔，全部同屏不遮挡；'
+            '常规页「配置迁移」移到「全局热键」右侧同一行，「打开配置文件目录」置于配置迁移按钮下方，三按钮同宽沿网格线对齐，备注宽度与两按钮及间隔一致；'
+            '任务栏窗口外观标题与控件中心对齐、颜色两行按钮同宽同列居中；'
+            '多行说明与前置标题首行顶对齐；'
+            '托盘左键 / 右键菜单进入选项设置后台预热，快速响应。<br><br>'
             '<b>快捷操作</b>：默认 ALT+A 截图、ALT+S 贴图、ALT+H 悬停行情、ALT+T 任务栏显隐（均可自定义）；'
             '贴图滚轮默认以鼠标所在点为基准缩放（可在贴图设置改为以左上角为基准）；'
             '截图工具栏默认将「椭圆 / 保存 / 取消」收进最右 » 折叠面板（可在截图页自行调整）；'
@@ -4698,9 +4878,7 @@ def patch_settings_dialog():
 
     def update_name_preview(self):
         """命名预览：示例与可用占位符各自完整同一行，绝不省略/裁切。"""
-        if not hasattr(self, 'lbl_name') or getattr(
-                self, '_designer_active', False) or _in_designer_page(
-                    self.lbl_name):
+        if not hasattr(self, 'lbl_name'):
             return
         full = getattr(self, '_namerule_preview_text', '')
         if full:
@@ -4766,13 +4944,6 @@ def patch_settings_dialog():
         if hasattr(self, '_stock_page'):
             _adapt_layout(self._stock_page)
         update_name_preview(self)
-        # 可视化布局调节层：测试版脱离布局进入自由编辑；正式版回放已保存布局
-        try:
-            from app import layout_designer
-            layout_designer.setup_dialog(
-                self, interactive=bool(LAYOUT_DESIGNER_MODE))
-        except Exception:
-            pass
 
     def resizeEvent(self, e):
         orig_resize(self, e)
@@ -5459,8 +5630,3 @@ def apply_all():
     patch_pinboard()
     patch_settings_dialog()
     patch_main()
-    try:
-        from app import layout_designer
-        layout_designer.enable(interactive=bool(LAYOUT_DESIGNER_MODE))
-    except Exception:
-        pass
