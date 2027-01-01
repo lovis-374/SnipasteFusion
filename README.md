@@ -3,7 +3,7 @@
 **一个 exe、一个进程、一个托盘图标**：把 Snipaste 式截图贴图与 TrafficMonitor 式网速 / 股票期货行情任务栏融合到同一个 Windows 桌面工具中。
 
 - **当前版本**：`2.1.0-fusion-ui`（配置格式版本 `12`，单文件、免安装、无控制台窗口）
-- **正式便携版**：`Snipaste.exe`，29,041,078 字节（约 27.7 MB；已剔除未使用的 Qt 模块与插件）
+- **正式便携版**：`Snipaste.exe`，28,886,965 字节（约 27.6 MB；已剔除未使用的 Qt 模块与插件）
 - **运行环境**：Windows 10 / 11 64 位，双击即用，无需额外运行库
 - **正式版下载**：[Snipaste.exe（GitHub Releases）](https://github.com/lovis-374/SnipasteFusion/releases/latest/download/Snipaste.exe)
 
