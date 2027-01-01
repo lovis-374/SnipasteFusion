@@ -50,6 +50,9 @@ from PySide6.QtWidgets import (
 
 UI_FONT_FAMILY = 'Microsoft YaHei UI'
 UI_FONT_SIZE = 9  # 12px @ 96dpi
+# 测试版开关：True 时启用设置页可视化布局调节（拖拽 / 对齐虚线 / 逐页确认保存）
+# 正式版保持 False，但仍会自动回放用户保存过的 layout_design.json
+LAYOUT_DESIGNER_MODE = False
 # 当前主控制器（用于设置页开关立即生效，如关闭截图时收起活动遮罩）
 _ACTIVE_CTRL = None
 LAST_GRAB_DPR = 1.0
@@ -524,6 +527,11 @@ def init_app_style(app):
         app._snipaste_text_center_filter = _InputTextCenterFilter(app)
         app.installEventFilter(app._snipaste_text_center_filter)
         app._snipaste_text_center_filter_installed = True
+    try:
+        from app import layout_designer
+        layout_designer.enable(interactive=bool(LAYOUT_DESIGNER_MODE))
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -2817,7 +2825,7 @@ def _align_output_rows(root):
     """截图-输出：保存文件夹与文件名规则输入框沿同一网格线对齐、同宽同高。"""
     out = next((g for g in root.findChildren(QGroupBox)
                 if g.title().startswith('输出（')), None)
-    if out is None:
+    if out is None or _in_designer_page(out):
         return
     lay = out.layout()
     if not isinstance(lay, QFormLayout):
@@ -2868,7 +2876,7 @@ def _adapt_arrange_grid(root, avail):
     """窄窗口下收紧「排列方式」网格间距与标签列，保证右边框完整显示。"""
     g = next((l for l in root.findChildren(QGridLayout)
               if l.objectName() == 'r13ArrangeGrid'), None)
-    if g is None:
+    if g is None or _in_designer_page(g.parentWidget()):
         return
     tight = avail < 840
     g.setHorizontalSpacing(4 if tight else 8)
@@ -2878,6 +2886,8 @@ def _adapt_arrange_grid(root, avail):
     g.setColumnMinimumWidth(1, lbl_w)
     g.setColumnMinimumWidth(4, lbl_w)
     for w in root.findChildren(QLabel):
+        if _in_designer_page(w):
+            continue
         if bool(w.property('arrangeColorLabel')) or bool(
                 w.property('arrangeOpacityLabel')):
             w.setFixedWidth(lbl_w)
@@ -2893,8 +2903,11 @@ def _tighten_settings_layouts(root):
     avail = (sa.viewport().width() if sa is not None else root.width()) or 900
     hint_min_w = max(180, min(_HINT_MIN_WIDTH, avail - 200))
     long_min_w = max(180, min(320, avail - 240))
-    _adapt_arrange_grid(root, avail)
+    if not any(_in_designer_page(g) for g in root.findChildren(QGroupBox)):
+        _adapt_arrange_grid(root, avail)
     for lay in root.findChildren(QLayout):
+        if _in_designer_page(lay.parentWidget()):
+            continue
         if isinstance(lay, QFormLayout):
             # 所有行标题与对应控件保持同一水平中心线；控件本身不拉宽，
             # 多余空间留在表单右侧，避免标题与输入框之间出现巨大空隙。
@@ -3015,6 +3028,16 @@ def _tighten_settings_layouts(root):
                 lay.setProperty('r14Tight', True)
 
 
+def _in_designer_page(widget):
+    """判断控件是否属于已脱离布局的「可视化调节页」，此类页面不再自动重排。"""
+    p = widget.parentWidget() if widget is not None else None
+    while p is not None:
+        if getattr(p, '_designer_detached', False):
+            return True
+        p = p.parentWidget()
+    return False
+
+
 def _adapt_layout(widget, depth=0):
     """统一控件尺寸策略：解除固定宽度、禁止垂直压缩、长说明完整换行显示。
 
@@ -3026,8 +3049,13 @@ def _adapt_layout(widget, depth=0):
     """
     if widget is None or depth > 6:
         return
+    if getattr(widget, '_designer_detached', False) or getattr(
+            widget, '_designer_active', False):
+        return
     # 先处理布局的拉伸策略与表单标签列
     for lay in widget.findChildren(QLayout):
+        if _in_designer_page(lay.parentWidget()):
+            continue
         if isinstance(lay, QFormLayout):
             # 含多行说明的表单：字段名与首行文字顶对齐
             has_multiline = any(
@@ -3085,6 +3113,8 @@ def _adapt_layout(widget, depth=0):
     # 再逐个控件解除固定宽度 / 固定高度与垂直压缩
     name_label = getattr(widget, 'lbl_name', None)
     for w in widget.findChildren(QWidget):
+        if _in_designer_page(w):
+            continue
         if w.objectName() in ('colorSwatch', 'liveColorPicker',
                               'pickedColorCode', 'pinPixmapLabel'):
             continue
@@ -3175,10 +3205,12 @@ def _adapt_layout(widget, depth=0):
             w.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
 
     for sa in widget.findChildren(QScrollArea):
+        inner = sa.widget()
+        if inner is not None and getattr(inner, '_designer_detached', False):
+            continue
         sa.setWidgetResizable(True)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sa.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        inner = sa.widget()
         if inner is not None:
             inner.setMinimumWidth(0)
             inner.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
@@ -4495,7 +4527,9 @@ def patch_settings_dialog():
 
     def update_name_preview(self):
         """命名预览：示例与可用占位符各自完整同一行，绝不省略/裁切。"""
-        if not hasattr(self, 'lbl_name'):
+        if not hasattr(self, 'lbl_name') or getattr(
+                self, '_designer_active', False) or _in_designer_page(
+                    self.lbl_name):
             return
         full = getattr(self, '_namerule_preview_text', '')
         if full:
@@ -4560,6 +4594,13 @@ def patch_settings_dialog():
         if hasattr(self, '_stock_page'):
             _adapt_layout(self._stock_page)
         update_name_preview(self)
+        # 可视化布局调节层：测试版脱离布局进入自由编辑；正式版回放已保存布局
+        try:
+            from app import layout_designer
+            layout_designer.setup_dialog(
+                self, interactive=bool(LAYOUT_DESIGNER_MODE))
+        except Exception:
+            pass
 
     def resizeEvent(self, e):
         orig_resize(self, e)
@@ -5246,3 +5287,8 @@ def apply_all():
     patch_pinboard()
     patch_settings_dialog()
     patch_main()
+    try:
+        from app import layout_designer
+        layout_designer.enable(interactive=bool(LAYOUT_DESIGNER_MODE))
+    except Exception:
+        pass
