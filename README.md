@@ -3,9 +3,9 @@
 **一个 exe、一个进程、一个托盘图标**：把 Snipaste 式截图贴图与 TrafficMonitor 式网速 / 股票期货行情任务栏融合到同一个 Windows 桌面工具中。
 
 - **当前版本**：`2.1.0-fusion-ui`（配置格式版本 `12`，单文件、无控制台窗口）
-- **程序大小**：`29,014,677` 字节（约 27.7 MB，已剔除未使用的 Qt 模块与插件）
+- **程序大小**：正式版 `29,052,987` 字节、布局调节测试版 `29,053,072` 字节（约 27.7 MB，已剔除未使用的 Qt 模块与插件）
 - **运行环境**：Windows 10 / 11 64 位，无需安装、无需额外运行库
-- **下载地址**：[Releases 最新版 Snipaste.exe](https://github.com/lovis-374/SnipasteFusion/releases/latest/download/Snipaste.exe)
+- **下载地址**：[正式版 Snipaste.exe](https://github.com/lovis-374/SnipasteFusion/releases/latest/download/Snipaste.exe) · [布局调节测试版 Snipaste_Test.exe](https://github.com/lovis-374/SnipasteFusion/releases/latest/download/Snipaste_Test.exe)
 
 > 替换旧版前请先退出正在运行的 `Snipaste.exe`（程序内置单实例互斥）。全部设置与自选标的保存在 `%APPDATA%\Snipaste\config.json`，更新后自动保留并兼容迁移。
 
@@ -76,6 +76,19 @@
 
 ---
 
+## 布局调节测试版（Snipaste_Test.exe）
+
+测试版与正式版**功能、配置与外观完全一致**，仅额外开启「选项设置」各页面的可视化布局编辑能力，方便逐页微调排列后把布局参数回传：
+
+1. 打开测试版 →「选项设置」，标题栏会显示「· 布局调节测试版」；每个标签页右下角出现「确认保存本页」与「恢复本页默认」。
+2. **拉伸宽高**：鼠标移到任意标题框、输入框、按钮、复选框、备注文字框或分组框的边缘 / 四角，光标变为双向箭头后按住拖动即可调整宽度与高度。
+3. **移动位置**：按住控件主体拖动即可整体移动；点击行为（勾选、输入、打开下拉）仍正常保留。
+4. **对齐虚线**：拖动时自动比对同页其它控件的左边 / 中线 / 右边与上边 / 中线 / 下边，一旦对齐即吸附，并在页面绘制竖直 / 水平红色虚线定位线；蓝色虚框标出当前选中控件。
+5. **逐页确认**：每页调好后点右下角「确认保存本页」，写入 `%APPDATA%\Snipaste\layout_design.json`（含每个控件的稳定 ID、坐标、尺寸与可读标签）；可直接上传该文件回传布局。点「恢复本页默认」可撤销该页调整。
+6. 正式版 `Snipaste.exe` 启动时会**自动回放**已保存的布局；未保存过布局时与之前完全一致。
+
+---
+
 ## 配置迁移与跨电脑一致性
 
 - 所有设置即时写盘到 `%APPDATA%\Snipaste\config.json`（原子替换），支持导入 / 导出。
@@ -107,11 +120,14 @@
 | `README.md` | 本说明文档与下载入口 |
 | `src/entry_Snipaste.py` | 程序唯一入口：先加载修复层，再启动原版主控制器 |
 | `src/app_fixes.py` | 运行时 monkey-patch 修复层（UI、布局、DPI、比例迁移、交互修复） |
+| `src/layout_designer.py` | 可视化布局调节层（拖拽 / 对齐虚线 / 逐页确认保存 / 正式版回放） |
 | `src/manager_page.py` | 股票 / 期货完整自选管理页 |
+| `src/entry_Snipaste_test.py` | 布局调节测试版入口（仅开启 `LAYOUT_DESIGNER_MODE`） |
 | `tools/verify_all.py` | 综合回归验证脚本 |
 | `tools/test_fixes.py` | 补丁基础测试脚本 |
 | `images/` | 界面预览图 |
-| Releases `Snipaste.exe` | 可直接运行的单文件发布包 |
+| Releases `Snipaste.exe` | 可直接运行的正式版单文件发布包 |
+| Releases `Snipaste_Test.exe` | 布局调节测试版单文件发布包 |
 
 ---
 
