@@ -408,8 +408,8 @@ def setup_dialog(dlg, interactive=False):
     """在 SettingsDialog 完成原始自适应后调用；首次显示后执行脱离。"""
     pages = load_layouts()
     dlg._designer_active = bool(interactive)
-    if interactive and '布局调节测试版' not in dlg.windowTitle():
-        dlg.setWindowTitle(dlg.windowTitle() + ' · 布局调节测试版')
+    if interactive and '布局调节 Beta 版' not in dlg.windowTitle():
+        dlg.setWindowTitle(dlg.windowTitle() + ' · 布局调节 Beta 版')
 
     def _apply():
         if getattr(dlg, '_designer_applied', False) or not dlg.isVisible():
