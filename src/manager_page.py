@@ -25,11 +25,10 @@ from app.theme import STYLE, LAYOUT_BTN_QSS
 HINT_QSS = 'color:#6B7280;font-size:11px;'
 
 
-class _NoWheelSpinBox(QSpinBox):
-    """刷新间隔专用：禁止鼠标滚轮误改数值，只允许点击箭头或直接输入。"""
+# 滚轮误改数值由 fixes._InputPolishFilter 全局统一拦截（含本页刷新间隔），
+# 这里保留旧类名做别名，便于外部引用。
+_NoWheelSpinBox = QSpinBox
 
-    def wheelEvent(self, event):
-        event.accept()
 SOURCE_BTN_QSS = (
     'QPushButton[sourceId]{background:#F2F4F7;color:#3C4149;'
     'border:1px solid #C9CFD8;border-radius:5px;}'
@@ -114,34 +113,46 @@ class SymbolManagerPage(QWidget):
         pair.setContentsMargins(0, 0, 0, 0)
         pair.setSpacing(14)
 
+        panel_qss = (
+            'QFrame#symbolPanel{background:#FFFFFF;border:1px solid #D6DCE6;'
+            'border-radius:8px;}'
+            'QLabel#panelTitle{color:#2563EB;font-weight:600;padding:0 0 0 2px;}'
+            'QListWidget#candList,QListWidget#selList{background:#F8FAFD;'
+            'border:none;border-radius:6px;padding:2px 2px;}'
+            'QListWidget#candList::item,QListWidget#selList::item{'
+            'padding:5px 6px;border-radius:4px;}'
+            'QListWidget#candList::item:hover,QListWidget#selList::item:hover{'
+            'background:#EEF4FF;}'
+            'QListWidget#candList::item:selected,QListWidget#selList::item:selected{'
+            'background:#E1ECFF;color:#1D4ED8;}')
+
         def _panel(title):
             panel = QFrame()
             panel.setObjectName('symbolPanel')
-            panel.setStyleSheet(
-                'QFrame#symbolPanel{background:#FFFFFF;border:1px solid #D8DCE3;'
-                'border-radius:6px;}'
-                'QLabel#panelTitle{color:#2563EB;font-weight:600;}')
+            panel.setStyleSheet(panel_qss)
             pl = QVBoxLayout(panel)
-            pl.setContentsMargins(10, 10, 10, 10)
+            pl.setContentsMargins(12, 10, 12, 12)
             pl.setSpacing(8)
             t = QLabel(title)
             t.setObjectName('panelTitle')
             pl.addWidget(t)
             return panel, pl
 
+        def _list(name, min_h):
+            lw = QListWidget()
+            lw.setObjectName(name)
+            lw.setFrameShape(QFrame.NoFrame)
+            lw.setMinimumHeight(min_h)
+            lw.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            return lw
+
         left, ll = _panel('候选（双击添加）')
-        self.cand = QListWidget()
-        self.cand.setObjectName('candList')
-        self.cand.setMinimumHeight(200)
-        self.cand.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.cand = _list('candList', 200)
         ll.addWidget(self.cand, 1)
         pair.addWidget(left, 1)
 
         right, rl = _panel('当前自选（双击移除）')
-        self.sel = QListWidget()
-        self.sel.setObjectName('selList')
-        self.sel.setMinimumHeight(160)
-        self.sel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.sel = _list('selList', 160)
         rl.addWidget(self.sel, 1)
         br = QGridLayout()
         br.setHorizontalSpacing(8)
@@ -172,8 +183,9 @@ class SymbolManagerPage(QWidget):
         r_ref.addWidget(QLabel('刷新间隔(秒)'))
         self.spin = _NoWheelSpinBox()
         self.spin.setRange(1, 600)
-        self.spin.setMinimumWidth(96)
-        self.spin.setMaximumWidth(120)
+        self.spin.setMinimumWidth(88)
+        self.spin.setMaximumWidth(110)
+        self.spin.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.spin.setValue(int(self.cfg.get('stock_refresh_sec', 5)))
         self.spin.valueChanged.connect(lambda v: self.cfg.set('stock_refresh_sec', int(v)))
         r_ref.addWidget(self.spin)
@@ -189,9 +201,8 @@ class SymbolManagerPage(QWidget):
         ol.addLayout(r_ref)
 
         sep = QFrame()
-        sep.setFrameShape(QFrame.HLine)
-        sep.setFrameShadow(QFrame.Sunken)
-        sep.setStyleSheet('color:#D8DCE3;')
+        sep.setFixedHeight(1)
+        sep.setStyleSheet('background:#E6EAF1;border:none;')
         ol.addWidget(sep)
 
         cur = str(self.cfg.get('quote_source', 'sina'))
